@@ -7,12 +7,8 @@ paralel, lalu bandingkan untuk mencari selisih harga (spread/arbitrage).
 import concurrent.futures as cf
 import time
 
-import requests
-
 import cache
-
-HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag realtime)"}
-TIMEOUT = 10
+from common import http_get
 
 
 def fmt_price(v):
@@ -28,9 +24,7 @@ def fmt_price(v):
 
 
 def _get(url):
-    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+    return http_get(url)
 
 
 def binance(base, quote="USDT"):

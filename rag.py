@@ -448,12 +448,18 @@ def overview_answer():
         fg_s = "n/a"
     chg = g.get("mcap_change_24h")
     chg_s = f"{chg:+.2f}%" if chg is not None else "n/a"
+    btc_dom = g.get("btc_dominance")
+    eth_dom = g.get("eth_dominance")
+    dom_s = (f"{btc_dom:.2f}%" if btc_dom is not None else "n/a") + " | ETH: " + \
+            (f"{eth_dom:.2f}%" if eth_dom is not None else "n/a")
+    active = g.get("active_cryptos")
+    active_s = f"{active:,}" if active else "n/a"
     lines = [
         "Ringkasan pasar crypto global:",
-        f"- Total market cap: {fmt_usd(g['total_mcap_usd'])} ({fmt_big(g['total_mcap_usd'])}), 24j {chg_s}",
-        f"- Volume 24 jam: {fmt_usd(g['total_volume_usd'])}",
-        f"- Dominasi BTC: {g['btc_dominance']:.2f}% | ETH: {g['eth_dominance']:.2f}%",
-        f"- Koin aktif: {g['active_cryptos']:,}",
+        f"- Total market cap: {fmt_usd(g.get('total_mcap_usd'))} ({fmt_big(g.get('total_mcap_usd'))}), 24j {chg_s}",
+        f"- Volume 24 jam: {fmt_usd(g.get('total_volume_usd'))}",
+        f"- Dominasi BTC: {dom_s}",
+        f"- Koin aktif: {active_s}",
         f"- Fear & Greed: {fg_s}",
         f"\n(sumber: CoinGecko + alternative.me, {_ts_str((g.get('updated_at') or 0) * 1000)})",
     ]
@@ -1254,14 +1260,15 @@ def main():
             stream_obj.start()
             stream_obj.wait_ready(4)
 
-    print("=" * 60)
-    ans = route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj)
-    if ans:
-        print(ans)
-    print("=" * 60)
-
-    if stream_obj is not None:
-        stream_obj.stop()
+    try:
+        print("=" * 60)
+        ans = route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj)
+        if ans:
+            print(ans)
+        print("=" * 60)
+    finally:
+        if stream_obj is not None:
+            stream_obj.stop()
 
 
 if __name__ == "__main__":

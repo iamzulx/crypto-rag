@@ -7,26 +7,27 @@
 
 import concurrent.futures as cf
 
-import requests
-
 import cache
-
-HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag market)"}
-TIMEOUT = 10
+from common import http_get
 
 BINANCE_FAPI = "https://fapi.binance.com/fapi/v1"
 
 
 def _get(url):
-    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+    return http_get(url)
+
+
+def _f(v, default=0.0):
+    """Konversi ke float dengan aman."""
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return default
 
 
 def derivatives(base, quote="USDT"):
     """Funding rate, mark price, dan open interest dari Binance Futures."""
     sym = f"{base}{quote}".upper()
-    prem, oi = {}, {}
 
     def _prem():
         return _get(f"{BINANCE_FAPI}/premiumIndex?symbol={sym}")
@@ -39,9 +40,11 @@ def derivatives(base, quote="USDT"):
         prem = fp.result()
         oi = fo.result()
 
-    funding = float(prem.get("lastFundingRate", 0))
-    mark = float(prem.get("markPrice", 0))
-    oi_contracts = float(oi.get("openInterest", 0))
+    if not isinstance(prem, dict) or "markPrice" not in prem:
+        raise ValueError(f"data derivatif tak tersedia untuk {sym}")
+    funding = _f(prem.get("lastFundingRate"))
+    mark = _f(prem.get("markPrice"))
+    oi_contracts = _f(oi.get("openInterest")) if isinstance(oi, dict) else 0.0
     return {
         "symbol": sym,
         "funding_rate": funding,
@@ -51,7 +54,7 @@ def derivatives(base, quote="USDT"):
         "open_interest": oi_contracts,
         "open_interest_usd": oi_contracts * mark,
         "next_funding_time": prem.get("nextFundingTime"),
-        "time": oi.get("time"),
+        "time": oi.get("time") if isinstance(oi, dict) else None,
     }
 
 
@@ -60,16 +63,19 @@ def cached_derivatives(base, quote="USDT"):
 
 
 def fear_greed(limit=1):
-    data = _get(f"https://api.alternative.me/fng/?limit={limit}")["data"]
+    resp = _get(f"https://api.alternative.me/fng/?limit={limit}")
+    data = (resp or {}).get("data") or []
+    if not data:
+        raise ValueError("Fear & Greed Index kosong")
     latest = data[0]
     out = {
-        "value": int(latest["value"]),
-        "classification": latest["value_classification"],
-        "timestamp": int(latest["timestamp"]),
+        "value": int(_f(latest.get("value"))),
+        "classification": latest.get("value_classification", "n/a"),
+        "timestamp": int(_f(latest.get("timestamp"))),
     }
     if limit > 1:
         out["history"] = [
-            {"value": int(d["value"]), "classification": d["value_classification"]}
+            {"value": int(_f(d.get("value"))), "classification": d.get("value_classification", "n/a")}
             for d in data
         ]
     return out
@@ -82,7 +88,7 @@ def cached_fear_greed(limit=1):
 def protocol_tvl(slug):
     """TVL sebuah protokol DeFi (mis. 'aave', 'uniswap', 'lido')."""
     val = _get(f"https://api.llama.fi/tvl/{slug}")
-    return float(val)
+    return _f(val)
 
 
 def cached_protocol_tvl(slug):
@@ -92,18 +98,26 @@ def cached_protocol_tvl(slug):
 def chains_tvl(top=10):
     """TVL per chain, diurutkan terbesar."""
     data = _get("https://api.llama.fi/v2/chains")
+    if not isinstance(data, list):
+        raise ValueError("data chains TVL tak terduga")
     data.sort(key=lambda c: c.get("tvl") or 0, reverse=True)
-    return [{"name": c["name"], "tvl": c.get("tvl") or 0} for c in data[:top]]
+    return [{"name": c.get("name", "?"), "tvl": c.get("tvl") or 0} for c in data[:top]]
 
 
 def global_overview():
     """Ringkasan pasar global: total mcap, dominasi BTC/ETH, perubahan 24 jam."""
-    g = _get("https://api.coingecko.com/api/v3/global")["data"]
+    resp = _get("https://api.coingecko.com/api/v3/global")
+    g = (resp or {}).get("data")
+    if not isinstance(g, dict):
+        raise ValueError("data global tak tersedia")
+    mcap = g.get("total_market_cap") or {}
+    vol = g.get("total_volume") or {}
+    dom = g.get("market_cap_percentage") or {}
     return {
-        "total_mcap_usd": g["total_market_cap"]["usd"],
-        "total_volume_usd": g["total_volume"]["usd"],
-        "btc_dominance": g["market_cap_percentage"].get("btc"),
-        "eth_dominance": g["market_cap_percentage"].get("eth"),
+        "total_mcap_usd": mcap.get("usd"),
+        "total_volume_usd": vol.get("usd"),
+        "btc_dominance": dom.get("btc"),
+        "eth_dominance": dom.get("eth"),
         "mcap_change_24h": g.get("market_cap_change_percentage_24h_usd"),
         "active_cryptos": g.get("active_cryptocurrencies"),
         "updated_at": g.get("updated_at"),
@@ -113,16 +127,22 @@ def global_overview():
 def top_movers(direction="gainers", n=5, min_volume=5_000_000):
     """Top gainer/loser 24 jam dari Binance (pair USDT dengan volume signifikan)."""
     allt = _get("https://api.binance.com/api/v3/ticker/24hr")
-    rows = [
-        {
-            "symbol": t["symbol"][:-4],
-            "change_pct": float(t["priceChangePercent"]),
-            "price": float(t["lastPrice"]),
-            "volume_usd": float(t["quoteVolume"]),
-        }
-        for t in allt
-        if t["symbol"].endswith("USDT") and float(t["quoteVolume"]) >= min_volume
-    ]
+    if not isinstance(allt, list):
+        raise ValueError("data ticker 24hr tak terduga")
+    rows = []
+    for t in allt:
+        sym = t.get("symbol", "")
+        if not sym.endswith("USDT"):
+            continue
+        vol = _f(t.get("quoteVolume"))
+        if vol < min_volume:
+            continue
+        rows.append({
+            "symbol": sym[:-4],
+            "change_pct": _f(t.get("priceChangePercent")),
+            "price": _f(t.get("lastPrice")),
+            "volume_usd": vol,
+        })
     rows.sort(key=lambda r: r["change_pct"], reverse=(direction == "gainers"))
     return rows[:n]
 

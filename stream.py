@@ -12,12 +12,15 @@ Pemakaian:
 """
 
 import json
+import os
+import sys
 import threading
 import time
 
 import websocket
 
 WS_URL = "wss://stream.binance.com:9443/stream"
+_DEBUG = bool(os.environ.get("CRYPTO_RAG_DEBUG"))
 
 
 class PriceStream:
@@ -31,7 +34,8 @@ class PriceStream:
         self._running = False
 
     def _streams(self):
-        return "/".join(f"{s}@trade" for s in self.symbols)
+        with self._lock:
+            return "/".join(f"{s}@trade" for s in self.symbols)
 
     def _on_message(self, ws, message):
         msg = json.loads(message)
@@ -44,7 +48,8 @@ class PriceStream:
             self._ready.set()
 
     def _on_error(self, ws, err):
-        pass
+        if _DEBUG:
+            print(f"[stream] WS error: {err}", file=sys.stderr)
 
     def _run(self):
         url = f"{WS_URL}?streams={self._streams()}"
@@ -56,8 +61,9 @@ class PriceStream:
                     on_error=self._on_error,
                 )
                 self._ws.run_forever(ping_interval=180, ping_timeout=10)
-            except Exception:
-                pass
+            except Exception as e:
+                if _DEBUG:
+                    print(f"[stream] run_forever gagal: {e}", file=sys.stderr)
             if self._running:
                 time.sleep(1)  # reconnect backoff
 
@@ -86,14 +92,16 @@ class PriceStream:
 
     def add_symbol(self, base, quote="USDT"):
         s = f"{base.lower()}{quote.lower()}"
-        if s in self.symbols:
-            return
-        self.symbols.append(s)
+        with self._lock:
+            if s in self.symbols:
+                return
+            self.symbols.append(s)
         if self._ws:
             try:
                 self._ws.send(json.dumps({"method": "SUBSCRIBE", "params": [f"{s}@trade"], "id": int(time.time())}))
-            except Exception:
-                pass
+            except Exception as e:
+                if _DEBUG:
+                    print(f"[stream] subscribe {s} gagal: {e}", file=sys.stderr)
 
     def stop(self):
         self._running = False

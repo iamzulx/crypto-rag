@@ -4,33 +4,28 @@ Dipakai untuk pertanyaan seperti "harga BTC seminggu terakhir", "tren ETH
 sebulan", dsb. Keyless, memakai endpoint /klines.
 """
 
-import requests
-
 import cache
-
-HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag history)"}
-TIMEOUT = 10
-
-
-def _get(url):
-    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+from common import http_get
 
 
 def klines(base, interval="1d", limit=30, quote="USDT"):
     sym = f"{base}{quote}".upper()
-    raw = _get(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
+    raw = http_get(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
+    if not isinstance(raw, list):
+        raise ValueError(f"respons klines tak terduga untuk {sym}")
     out = []
     for c in raw:
-        out.append({
-            "time": int(c[0]),
-            "open": float(c[1]),
-            "high": float(c[2]),
-            "low": float(c[3]),
-            "close": float(c[4]),
-            "volume": float(c[5]),
-        })
+        try:
+            out.append({
+                "time": int(c[0]),
+                "open": float(c[1]),
+                "high": float(c[2]),
+                "low": float(c[3]),
+                "close": float(c[4]),
+                "volume": float(c[5]),
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
     return out
 
 
