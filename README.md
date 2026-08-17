@@ -24,6 +24,7 @@ Router (deteksi intent)
 **Data pasar realtime (keyless):**
 - Harga spot dari 6 bursa (Binance, OKX, Bybit, KuCoin, Kraken, Coinbase) — dibandingkan untuk spread & arbitrase
 - Streaming harga sub-detik via Binance WebSocket (`--watch`, `--live`)
+- Tren harga historis (candle OHLC Binance) + SMA & analisis arah
 - Order book depth + estimasi slippage untuk notional tertentu
 - Funding rate + open interest (Binance Futures)
 - TVL protokol & per-chain (DefiLlama)
@@ -70,6 +71,13 @@ ENV var (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`) juga didukung dan 
 ## Pemakaian
 
 ```bash
+# Mode chat interaktif (default bila tanpa argumen) — punya memori follow-up
+venv/bin/python rag.py
+#   > apa itu Bitcoin
+#   > berapa harganya sekarang     (otomatis merujuk Bitcoin)
+#   > tren nya seminggu terakhir   (idem)
+#   > keluar
+
 # Konsep (RAG + LLM synthesis)
 venv/bin/python rag.py "apa itu Bitcoin"
 venv/bin/python rag.py "jelaskan impermanent loss"
@@ -78,6 +86,10 @@ venv/bin/python rag.py "jelaskan impermanent loss"
 venv/bin/python rag.py "harga BTC sekarang"
 venv/bin/python rag.py "bandingkan harga ETH di semua exchange"
 venv/bin/python rag.py --live "harga SOL"          # + harga WS sub-detik
+
+# Tren harga historis (candle Binance)
+venv/bin/python rag.py "harga BTC seminggu terakhir"
+venv/bin/python rag.py "tren ETH sebulan terakhir"
 
 # Streaming live di terminal (multi-koin)
 venv/bin/python rag.py --watch BTC ETH SOL
@@ -95,9 +107,12 @@ venv/bin/python rag.py "koin defi terbesar"
 venv/bin/python rag.py "tren market cap Solana"
 
 # Flag
+#   --chat     mode percakapan interaktif (default bila tanpa argumen)
 #   --rule     paksa jawaban ekstraktif (tanpa LLM)
 #   --rerank   pakai cross-encoder reranker (lebih presisi, lebih lambat)
 #   --realtime paksa mode harga realtime
+#   --live     tampilkan harga WS Binance di jawaban realtime
+#   --watch    streaming harga live di terminal
 ```
 
 ## Struktur modul
@@ -110,6 +125,7 @@ venv/bin/python rag.py "tren market cap Solana"
 | `knowledge_index.py` | Bangun FAISS index korpus pengetahuan |
 | `realtime.py` | Agregator harga 6 bursa + order book + slippage |
 | `stream.py` | Streaming harga Binance WebSocket |
+| `history.py` | Candle OHLC historis + analisis tren (SMA) |
 | `market.py` | Funding rate, OI, TVL, Fear & Greed, overview, movers |
 | `symbols.py` | Normalisasi simbol lintas platform |
 | `cache.py` | Cache TTL in-memory |

@@ -19,6 +19,7 @@ import realtime
 import market
 import symbols
 import stream
+import history
 import llm
 from common import TOKEN_RE, tokenize, fmt_usd, fmt_big
 
@@ -89,6 +90,22 @@ def realtime_intent(q):
 
 def deriv_intent(q):
     return re.search(r"funding|open interest|\boi\b|derivatif|derivative|futures|perpetual|perp", q, re.IGNORECASE) is not None
+
+
+def history_intent(q):
+    # tren/riwayat harga dengan rentang waktu -> pakai candle live Binance
+    # (kecuali soal market cap, itu ditangani RAG statis)
+    if re.search(r"market cap|kapitalisasi|marketcap", q, re.IGNORECASE):
+        return False
+    has_range = re.search(
+        r"\d+\s*(hari|minggu|bulan|jam|day|week|month|hour)|"
+        r"seminggu|sebulan|semingguan|sebulanan|kemarin|minggu (lalu|ini)|"
+        r"bulan (lalu|ini)|24 jam|7 hari|30 hari|setahun|tahunan",
+        q, re.IGNORECASE,
+    )
+    has_price = re.search(r"harga|price|tren|trend|pergerakan|riwayat|histori|chart|grafik|candle|ohlc", q, re.IGNORECASE)
+    return bool(has_range and has_price)
+
 
 
 def sentiment_intent(q):
@@ -282,6 +299,59 @@ def _ts_str(ms):
     if not ms:
         return ""
     return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_range(q):
+    """Tentukan interval & jumlah candle dari rentang waktu di pertanyaan."""
+    ql = q.lower()
+    m = re.search(r"(\d+)\s*(jam|hour)", ql)
+    if m:
+        return "1h", min(int(m.group(1)), 168), f"{m.group(1)} jam"
+    m = re.search(r"(\d+)\s*(hari|day)", ql)
+    if m:
+        return "1d", min(int(m.group(1)), 365), f"{m.group(1)} hari"
+    m = re.search(r"(\d+)\s*(minggu|week)", ql)
+    if m:
+        return "1d", min(int(m.group(1)) * 7, 365), f"{m.group(1)} minggu"
+    m = re.search(r"(\d+)\s*(bulan|month)", ql)
+    if m:
+        return "1d", min(int(m.group(1)) * 30, 365), f"{m.group(1)} bulan"
+    if re.search(r"24 jam|sehari|hari ini|kemarin", ql):
+        return "1h", 24, "24 jam"
+    if re.search(r"seminggu|semingguan|7 hari|minggu (lalu|ini)", ql):
+        return "1d", 7, "seminggu"
+    if re.search(r"sebulan|sebulanan|30 hari|bulan (lalu|ini)", ql):
+        return "1d", 30, "sebulan"
+    if re.search(r"setahun|tahunan", ql):
+        return "1d", 365, "setahun"
+    return "1d", 30, "30 hari"
+
+
+def history_answer(index, q):
+    sym, name = pick_symbol(index, q)
+    if not sym:
+        return "Sebutkan koin untuk data historis, mis. 'harga BTC seminggu terakhir'."
+    interval, limit, label = _parse_range(q)
+    try:
+        candles = history.cached_klines(sym, interval, limit)
+    except Exception as e:
+        return f"Data historis {sym} tidak tersedia di Binance ({e})."
+    a = history.analyze(candles)
+    if not a:
+        return f"Data historis {sym} kosong."
+    arrow = "naik" if a["change_pct"] > 0 else "turun" if a["change_pct"] < 0 else "flat"
+    lines = [
+        f"Tren harga {name} ({sym}) — {label} terakhir ({a['n']} candle {interval}):",
+        f"- Awal: {realtime.fmt_price(a['first'])} → Terakhir: {realtime.fmt_price(a['last'])} ({a['change_pct']:+.2f}%, {arrow})",
+        f"- Tertinggi: {realtime.fmt_price(a['high'])} | Terendah: {realtime.fmt_price(a['low'])}",
+    ]
+    if a["sma7"]:
+        sma_line = f"- SMA7: {realtime.fmt_price(a['sma7'])}"
+        if a["sma25"]:
+            sma_line += f" | SMA25: {realtime.fmt_price(a['sma25'])} → {a['trend']}"
+        lines.append(sma_line)
+    lines.append(f"\n(sumber: Binance klines, {_now_str()})")
+    return "\n".join(lines)
 
 
 def deriv_answer(index, q):
@@ -721,12 +791,7 @@ def load_index(args):
     matrix = faiss.read_index(str(args.faiss_out))
     embedder = TextEmbedding(model_name=payload["model"], cache_dir=str(Path("data/models").resolve()), threads=4)
     bm25 = BM25(payload["docs"])
-    if not Path("data/knowledge.json").exists():
-        try:
-            import knowledge_index
-            knowledge_index.build()
-        except Exception as e:
-            print(f"gagal bangun knowledge index: {e}", file=sys.stderr)
+    # Korpus pengetahuan dibangun/di-refresh lazy oleh load_knowledge()
     return payload, matrix, embedder, bm25
 
 
@@ -745,12 +810,33 @@ _KNOWLEDGE = None
 
 
 def load_knowledge(embedder):
-    """Muat korpus pengetahuan (lazy, sekali). Return (chunks, faiss_index) atau None."""
+    """Muat korpus pengetahuan (lazy, sekali). Return (chunks, faiss_index) atau None.
+
+    Otomatis rebuild bila ada file knowledge/*.md yang lebih baru dari index.
+    """
     global _KNOWLEDGE
     if _KNOWLEDGE is not None:
         return _KNOWLEDGE
     kpath = Path("data/knowledge.json")
     fpath = Path("data/knowledge.faiss")
+
+    # Auto-refresh: rebuild jika korpus berubah (mtime .md > index) atau belum ada
+    kdir = Path("knowledge")
+    need_build = not kpath.exists() or not fpath.exists()
+    if not need_build and kdir.exists():
+        md_files = list(kdir.glob("*.md"))
+        if md_files:
+            newest_md = max(f.stat().st_mtime for f in md_files)
+            if newest_md > kpath.stat().st_mtime:
+                print("korpus pengetahuan berubah, rebuild index...", file=sys.stderr)
+                need_build = True
+    if need_build and kdir.exists() and list(kdir.glob("*.md")):
+        try:
+            import knowledge_index
+            knowledge_index.build()
+        except Exception as e:
+            print(f"gagal rebuild knowledge index: {e}", file=sys.stderr)
+
     if not kpath.exists() or not fpath.exists():
         _KNOWLEDGE = (None, None)
         return _KNOWLEDGE
@@ -875,6 +961,10 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
     if orderbook_intent(question):
         return orderbook_answer(index, question)
 
+    # 1b. Tren harga historis (candle) — sebelum realtime agar "harga BTC seminggu" tepat
+    if history_intent(question):
+        return history_answer(index, question)
+
     # 2. Harga realtime lintas bursa
     if args.realtime or realtime_intent(question) or price_of_coin_intent(index, question):
         return realtime_answer(index, question, stream_obj)
@@ -976,6 +1066,46 @@ def watch_mode(index, tokens, interval=2):
         ps.stop()
 
 
+def chat_mode(index, matrix, embedder, bm25, args):
+    """Mode percakapan interaktif dengan memori koin terakhir untuk follow-up."""
+    print("crypto-rag chat. Ketik pertanyaan, 'keluar' untuk berhenti.")
+    if llm.available() and not args.rule:
+        print("(LLM synthesis aktif)")
+    last_symbol = None
+    while True:
+        try:
+            q = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nsampai jumpa.")
+            break
+        if not q:
+            continue
+        if q.lower() in ("keluar", "exit", "quit", "q"):
+            print("sampai jumpa.")
+            break
+
+        # Follow-up: bila tak ada koin di pertanyaan tapi ada koin terakhir,
+        # dan pertanyaan tampak merujuk implisit ("harganya", "gimana", dst.)
+        sym, _ = pick_symbol(index, q)
+        effective_q = q
+        if not sym and last_symbol and re.search(
+            r"\b(nya|itu|tadi|tsb|dia|harganya|gimana|bagaimana|kalau|berapa)\b", q, re.IGNORECASE
+        ):
+            effective_q = f"{q} {last_symbol}"
+
+        try:
+            ans = route_and_answer(index, matrix, embedder, bm25, effective_q, args)
+        except Exception as e:
+            print(f"error: {e}")
+            continue
+        print(ans)
+
+        # Perbarui memori koin terakhir
+        new_sym, _ = pick_symbol(index, effective_q)
+        if new_sym:
+            last_symbol = new_sym
+
+
 def main():
     ap = argparse.ArgumentParser(description="RAG crypto: RAG statis + data pasar realtime lintas bursa")
     ap.add_argument("question", nargs="*", help="pertanyaan, mis. 'koin apa market cap terbesar?' atau daftar koin untuk --watch")
@@ -990,20 +1120,26 @@ def main():
     ap.add_argument("--rerank", action="store_true", help="pakai cross-encoder reranker (lebih presisi, lebih lambat)")
     ap.add_argument("--watch", action="store_true", help="pantau harga live streaming di terminal (bisa multi-koin: --watch BTC ETH SOL)")
     ap.add_argument("--live", action="store_true", help="tampilkan harga live WS Binance di jawaban realtime")
+    ap.add_argument("--chat", action="store_true", help="mode percakapan interaktif dengan memori konteks")
     args = ap.parse_args()
 
     tokens = args.question
     question = " ".join(tokens).strip()
-    if not question:
-        question = input("Pertanyaan: ").strip()
-        tokens = question.split()
-    if not question:
-        print("pertanyaan kosong")
-        return
+
+    # Tanpa argumen -> masuk mode chat interaktif
+    if not question and not args.watch:
+        args.chat = True
 
     index, matrix, embedder, bm25 = load_index(args)
 
+    if args.chat:
+        chat_mode(index, matrix, embedder, bm25, args)
+        return
+
     if args.watch:
+        if not question:
+            print("sebutkan koin, mis. --watch BTC ETH")
+            return
         watch_mode(index, tokens)
         return
 
