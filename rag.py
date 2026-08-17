@@ -211,17 +211,23 @@ EXCHANGE_NAMES = {"binance", "okx", "bybit", "kucoin", "kraken", "coinbase"}
 
 def pick_symbol(index, q):
     """Tentukan simbol koin (mis. BTC) yang ditanyakan untuk query realtime."""
+    sym, name, _ = pick_symbol_id(index, q)
+    return sym, name
+
+
+def pick_symbol_id(index, q):
+    """Seperti pick_symbol tapi juga kembalikan CoinGecko id (untuk fallback harga)."""
     coins = pick_coins(index, q)
     if coins:
         coins = sorted(coins, key=_cap, reverse=True)
         m = coins[0]["meta"]
-        return m["symbol"].upper(), m["name"]
+        return m["symbol"].upper(), m["name"], m.get("id")
     qwords_raw = set(TOKEN_RE.findall(q))
     for d in index["docs"]:
         sym = (d["meta"].get("symbol") or "").upper()
         if sym and sym in qwords_raw and sym.lower() not in COMMON_WORDS:
-            return sym, d["meta"]["name"]
-    return None, None
+            return sym, d["meta"]["name"], d["meta"].get("id")
+    return None, None, None
 
 
 def pick_exchanges(q):
@@ -237,12 +243,12 @@ def pick_exchanges(q):
 
 
 def realtime_answer(index, q, stream_obj=None):
-    sym, name = pick_symbol(index, q)
+    sym, name, coin_id = pick_symbol_id(index, q)
     if not sym:
         return ("Sebutkan koin yang ingin dicek harganya secara realtime, "
                 "mis. 'harga BTC realtime' atau 'bandingkan harga ETH di exchange'.")
     exchanges = pick_exchanges(q)
-    results = realtime.cached_fetch_all(sym, exchanges)
+    results = realtime.cached_fetch_all(sym, exchanges, coin_id)
     cmp = realtime.compare(results)
     if not cmp:
         errs = "; ".join(f"{n}: {e}" for n, e in (cmp or {}).get("errors", {}).items()) if cmp else ""
@@ -941,7 +947,8 @@ def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=
 def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=None):
     """Router terpadu: pilih tool/sumber terbaik untuk pertanyaan."""
     # 0. Pertanyaan konsep/edukasi -> korpus pengetahuan (dengan grounding data live)
-    if explain_intent(question):
+    #    Kecuali bila jelas meminta daftar koin per kategori (topic_override).
+    if explain_intent(question) and not topic_override(question):
         want_llm = args.llm or (not args.rule and llm.available())
         ans = knowledge_answer(embedder, index, question, matrix, bm25, use_llm=want_llm)
         if ans:

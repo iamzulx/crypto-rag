@@ -127,6 +127,29 @@ def coinbase(base, quote="USD"):
     }
 
 
+def coingecko(base, coin_id=None):
+    """Fallback harga via CoinGecko (untuk koin yang tak ada di bursa besar).
+
+    Butuh CoinGecko id (mis. 'pepe'); kalau tidak diberikan, pakai lowercase base.
+    """
+    cid = coin_id or base.lower()
+    d = _get(
+        f"https://api.coingecko.com/api/v3/simple/price?ids={cid}"
+        f"&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true"
+    )
+    if cid not in d:
+        raise ValueError(f"koin '{cid}' tidak ada di CoinGecko")
+    row = d[cid]
+    return {
+        "price": float(row["usd"]),
+        "change_pct": row.get("usd_24h_change"),
+        "high": None,
+        "low": None,
+        "volume": row.get("usd_24h_vol"),
+        "quote": "USD",
+    }
+
+
 EXCHANGES = {
     "Binance": (binance, "USDT"),
     "OKX": (okx, "USDT"),
@@ -137,8 +160,11 @@ EXCHANGES = {
 }
 
 
-def fetch_all(base, exchanges=None):
-    """Ambil harga base (mis. 'BTC') dari semua exchange secara paralel."""
+def fetch_all(base, exchanges=None, coin_id=None):
+    """Ambil harga base (mis. 'BTC') dari semua exchange secara paralel.
+
+    Bila tak satu bursa pun punya koin ini, fallback ke CoinGecko (pakai coin_id).
+    """
     names = exchanges or list(EXCHANGES)
     out = {}
 
@@ -159,13 +185,25 @@ def fetch_all(base, exchanges=None):
                 out[name] = data
             except Exception as e:
                 out[name] = {"error": str(e), "exchange": name}
+
+    # Fallback CoinGecko bila tidak ada bursa yang berhasil
+    ok = [n for n, d in out.items() if "error" not in d and d.get("price")]
+    if not ok:
+        try:
+            t0 = time.time()
+            data = coingecko(base, coin_id)
+            data["latency_ms"] = int((time.time() - t0) * 1000)
+            data["exchange"] = "CoinGecko"
+            out["CoinGecko"] = data
+        except Exception as e:
+            out["CoinGecko"] = {"error": str(e), "exchange": "CoinGecko"}
     return out
 
 
-def cached_fetch_all(base, exchanges=None):
+def cached_fetch_all(base, exchanges=None, coin_id=None):
     """fetch_all dengan cache TTL 3 detik (harga realtime tapi hemat request)."""
     key = f"fetchall:{base}:{','.join(exchanges) if exchanges else 'all'}"
-    return cache.cached(key, 3, lambda: fetch_all(base, exchanges))
+    return cache.cached(key, 3, lambda: fetch_all(base, exchanges, coin_id))
 
 
 def cached_order_book(base, quote="USDT"):
