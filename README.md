@@ -1,0 +1,134 @@
+# crypto-rag
+
+Asisten crypto berbahasa Indonesia yang menggabungkan **RAG** (Retrieval-Augmented Generation) dengan **data pasar realtime**. Menjawab pertanyaan konsep/edukasi dari korpus pengetahuan, sekaligus menyajikan harga, market cap, funding rate, TVL, dan sentimen langsung dari sumber live — tanpa API key untuk data pasar.
+
+## Filosofi arsitektur
+
+Prinsip inti crypto RAG yang benar: **jangan pernah menaruh angka pasar ke dalam vector store** karena instan basi. Data numerik (harga, funding, TVL) diambil live saat query lewat tool-call; RAG hanya untuk konsep, deskripsi, dan konteks statis. Angka tidak pernah lewat LLM sehingga bebas dari halusinasi harga.
+
+```
+Pertanyaan
+   │
+   ▼
+Router (deteksi intent)
+   ├── Konsep/edukasi ─────► Korpus pengetahuan (FAISS) ─┐
+   ├── Harga realtime ─────► 6 bursa + WebSocket          │
+   ├── Derivatif/funding ─► Binance Futures               ├─► (opsional) LLM synthesis
+   ├── TVL / on-chain ────► DefiLlama                      │    grounded + sitasi + timestamp
+   ├── Sentimen ──────────► Fear & Greed Index             │
+   └── Market cap/kategori► RAG statis koin (FAISS + RRF) ─┘
+```
+
+## Fitur
+
+**Data pasar realtime (keyless):**
+- Harga spot dari 6 bursa (Binance, OKX, Bybit, KuCoin, Kraken, Coinbase) — dibandingkan untuk spread & arbitrase
+- Streaming harga sub-detik via Binance WebSocket (`--watch`, `--live`)
+- Order book depth + estimasi slippage untuk notional tertentu
+- Funding rate + open interest (Binance Futures)
+- TVL protokol & per-chain (DefiLlama)
+- Fear & Greed Index (+tren)
+- Ringkasan pasar global (total mcap, dominasi BTC/ETH) + top gainer/loser
+
+**RAG:**
+- Retrieval hybrid: BM25 (keyword) + dense embedding (FAISS), digabung via Reciprocal Rank Fusion
+- Cross-encoder reranker opsional (`--rerank`)
+- Korpus pengetahuan 77+ topik Bahasa Indonesia (konsep, teknologi, kategori, trading, risiko, protokol, strategi, sejarah)
+- Filter kategori koin (defi, meme, AI, stablecoin, layer-1, dll.)
+
+**LLM synthesis (opsional):**
+- Merangkai konteks (pengetahuan + data live) jadi jawaban natural, grounded, dengan sitasi & disclaimer
+- Kompatibel endpoint OpenAI (StepFun, OpenAI, Groq, LM Studio, Ollama, dll.)
+- Fallback otomatis ke jawaban ekstraktif bila LLM tidak tersedia
+
+## Setup
+
+```bash
+python3 -m venv venv
+venv/bin/pip install requests numpy faiss-cpu fastembed websocket-client
+
+# Ambil data koin & bangun index (sekali)
+venv/bin/python fetch_data.py
+venv/bin/python index.py
+venv/bin/python knowledge_index.py
+```
+
+### Konfigurasi LLM (opsional)
+
+Salin `config.example.json` menjadi `config.json` lalu isi API key:
+
+```json
+{
+  "OPENAI_BASE_URL": "https://api.stepfun.ai/step_plan/v1",
+  "OPENAI_API_KEY": "your-key",
+  "OPENAI_MODEL": "step-3.5-flash"
+}
+```
+
+ENV var (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`) juga didukung dan menang atas config.json. Tanpa konfigurasi ini, sistem berjalan dengan jawaban ekstraktif.
+
+## Pemakaian
+
+```bash
+# Konsep (RAG + LLM synthesis)
+venv/bin/python rag.py "apa itu Bitcoin"
+venv/bin/python rag.py "jelaskan impermanent loss"
+
+# Harga realtime lintas bursa
+venv/bin/python rag.py "harga BTC sekarang"
+venv/bin/python rag.py "bandingkan harga ETH di semua exchange"
+venv/bin/python rag.py --live "harga SOL"          # + harga WS sub-detik
+
+# Streaming live di terminal (multi-koin)
+venv/bin/python rag.py --watch BTC ETH SOL
+
+# Data pasar
+venv/bin/python rag.py "funding rate BTC"
+venv/bin/python rag.py "TVL Aave"
+venv/bin/python rag.py "fear and greed index"
+venv/bin/python rag.py "ringkasan pasar crypto"
+venv/bin/python rag.py "top gainer hari ini"
+venv/bin/python rag.py "slippage beli BTC 5 juta"
+
+# RAG statis koin
+venv/bin/python rag.py "koin defi terbesar"
+venv/bin/python rag.py "tren market cap Solana"
+
+# Flag
+#   --rule     paksa jawaban ekstraktif (tanpa LLM)
+#   --rerank   pakai cross-encoder reranker (lebih presisi, lebih lambat)
+#   --realtime paksa mode harga realtime
+```
+
+## Struktur modul
+
+| File | Fungsi |
+|---|---|
+| `rag.py` | Router utama + orkestrasi tool + generator jawaban |
+| `fetch_data.py` | Ambil data koin (CoinGecko): market cap, harga, kategori, histori |
+| `index.py` | Bangun embedding + FAISS index koin |
+| `knowledge_index.py` | Bangun FAISS index korpus pengetahuan |
+| `realtime.py` | Agregator harga 6 bursa + order book + slippage |
+| `stream.py` | Streaming harga Binance WebSocket |
+| `market.py` | Funding rate, OI, TVL, Fear & Greed, overview, movers |
+| `symbols.py` | Normalisasi simbol lintas platform |
+| `cache.py` | Cache TTL in-memory |
+| `rerank.py` | Cross-encoder reranker |
+| `llm.py` | Sintesis jawaban via LLM (OpenAI-compatible) |
+| `common.py` | Util format & tokenisasi |
+| `knowledge/*.md` | Korpus pengetahuan crypto (Bahasa Indonesia) |
+
+## Sumber data
+
+| Sumber | Data | API key |
+|---|---|---|
+| Binance (REST + WS) | harga spot, order book, funding, OI | tidak |
+| OKX, Bybit, KuCoin, Kraken, Coinbase | harga spot | tidak |
+| DefiLlama | TVL protokol & chain | tidak |
+| alternative.me | Fear & Greed Index | tidak |
+| CoinGecko | market cap, kategori, histori, global | tidak (free tier) |
+
+## Catatan
+
+- Bukan nasihat keuangan. Semua jawaban bersifat edukatif (DYOR).
+- Data pasar bergantung ketersediaan bursa; koin tanpa stream trade (mis. delisted) memakai fallback REST.

@@ -1,0 +1,26 @@
+# Rahasia / kredensial — JANGAN commit
+config.json
+.env
+*.key
+
+# Data & artefak yang di-generate (bisa dibuat ulang)
+data/
+!data/.gitkeep
+
+# Virtualenv
+venv/
+.venv/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Log & sementara
+*.log
+/tmp/
+
+# OS
+.DS_Store
+Thumbs.db

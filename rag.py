@@ -1,0 +1,1027 @@
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+import warnings
+from collections import defaultdict
+from pathlib import Path
+
+import faiss
+import requests
+from fastembed import TextEmbedding
+
+import fetch_data
+import index as index_mod
+import realtime
+import market
+import symbols
+import stream
+import llm
+from common import TOKEN_RE, tokenize, fmt_usd, fmt_big
+
+warnings.filterwarnings("ignore", message=".*mean pooling.*")
+
+
+def trend_text(history):
+    if not history or not history.get("market_caps"):
+        return ""
+    mcs = [v for _, v in history["market_caps"]]
+    first, last = mcs[0], mcs[-1]
+    hi, lo = max(mcs), min(mcs)
+    pct = ((last - first) / first * 100) if first else 0
+    return (
+        f"histori market cap 30 hari terakhir: awal {fmt_big(first)}, tertinggi {fmt_big(hi)}, "
+        f"terendah {fmt_big(lo)}, terakhir {fmt_big(last)}, perubahan selama 30 hari {pct:+.1f}%"
+    )
+
+
+TOPIC_WORDS = {
+    "stablecoin", "defi", "nft", "gaming", "gamefi", "dex", "layer", "chain",
+    "scaling", "bridging", "ai", "artificial", "memecoin", "meme", "privacy",
+    "privacy", "oracle", "index", "launchpad", "exchange", "infrastructure",
+    "telegram", "meme", "rwa", "tokenisasi", "web3", "metaverse", "lending",
+    "staking", "yield", "liquid", "wallet", "payments", "mobile", "depin",
+}
+
+TOPIC_CATEGORY = {
+    "stablecoin": ["stablecoins"],
+    "defi": ["decentralized finance (defi)"],
+    "nft": ["nft"],
+    "gaming": ["gaming (gamefi)", "gaming"],
+    "gamefi": ["gaming (gamefi)", "gambling (gamblefi)"],
+    "dex": ["decentralized exchange (dex)"],
+    "ai": ["artificial intelligence (ai)"],
+    "artificial": ["artificial intelligence (ai)"],
+    "meme": ["meme"],
+    "memecoin": ["meme"],
+    "oracle": ["oracle"],
+    "rwa": ["real world assets (rwa)", "tokenized assets (rwa)"],
+    "web3": ["web3"],
+    "metaverse": ["metaverse"],
+    "lending": ["lending/borrowing"],
+    "staking": ["liquid staking", "liquid staking tokens"],
+    "yield": ["yield farming", "yield aggregator"],
+    "wallet": ["wallets"],
+    "payments": ["payment solutions"],
+    "depin": ["depin"],
+    "privacy": ["privacy coins"],
+    "layer": ["layer 1 (l1)", "layer 2 (l2)"],
+    "infrastructure": ["infrastructure"],
+    "exchange": ["exchange-based tokens", "centralized exchange (cex) token"],
+}
+
+
+def ranking_intent(q):
+    return re.search(r"terbesar|tertinggi|terkecil|terendah|teratas|top|ranking|peringkat|urutan|paling besar|paling kecil", q, re.IGNORECASE) is not None
+
+
+def realtime_intent(q):
+    return re.search(
+        r"realtime|real-time|real time|sekarang|saat ini|terkini|live|"
+        r"bandingkan harga|banding harga|beda harga|selisih|spread|arbitrase|arbitrage|"
+        r"exchange|bursa|binance|okx|bybit|kucoin|kraken|coinbase",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def deriv_intent(q):
+    return re.search(r"funding|open interest|\boi\b|derivatif|derivative|futures|perpetual|perp", q, re.IGNORECASE) is not None
+
+
+def sentiment_intent(q):
+    return re.search(r"fear|greed|takut|serakah|sentimen|sentiment|fng|mood pasar", q, re.IGNORECASE) is not None
+
+
+def tvl_intent(q):
+    return re.search(r"\btvl\b|total value locked|nilai terkunci|defillama|dana terkunci", q, re.IGNORECASE) is not None
+
+
+def overview_intent(q):
+    return re.search(
+        r"overview|ringkasan pasar|kondisi pasar|market cap total|total market cap|"
+        r"dominasi|dominance|dominan|kapitalisasi total|total kapitalisasi|"
+        r"gambaran pasar|market overview|keadaan pasar",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def movers_intent(q):
+    return re.search(
+        r"top gainer|top loser|gainer|loser|pump|dump|movers|"
+        r"paling naik|paling turun|naik terbanyak|turun terbanyak|melonjak|anjlok",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def orderbook_intent(q):
+    return re.search(
+        r"order book|orderbook|likuiditas|liquidity|slippage|kedalaman|depth|"
+        r"bid ask|beli.*juta|jual.*juta",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+
+
+def price_of_coin_intent(index, q):
+    """True jika user menanyakan HARGA sebuah koin spesifik (bukan market cap/tren/ranking)."""
+    if not re.search(r"\bharga\b|\bprice\b|berapa", q, re.IGNORECASE):
+        return False
+    if re.search(r"market cap|kapitalisasi|tren|histori|riwayat|ath|tertinggi sepanjang|"
+                 r"terbesar|terkecil|peringkat|ranking|volume", q, re.IGNORECASE):
+        return False
+    sym, _ = pick_symbol(index, q)
+    return sym is not None
+
+
+
+def change_intent(q):
+    return re.search(r"naik|turun|gain|loss|anjlok|melonjak", q, re.IGNORECASE) is not None
+
+
+def price_intent(q):
+    return re.search(r"mahal|murah|harga tertinggi|harga terendah|priciest|cheapest", q, re.IGNORECASE) is not None
+
+
+def price_docs(index, q, k):
+    desc = "murah" in q.lower() or "cheapest" in q.lower() or "terendah" in q.lower()
+    docs = sorted(index["docs"], key=lambda d: d["meta"].get("current_price") or 0, reverse=not desc)
+    return docs[:k]
+
+
+def trend_intent(q):
+    return re.search(r"tren|histori|riwayat|30 hari|perkembangan|naik turun", q, re.IGNORECASE) is not None
+
+
+def total_intent(q):
+    return re.search(r"total|keseluruhan|semua (koin|coin|crypto)|keseluruhan pasar", q, re.IGNORECASE) is not None
+
+
+COMMON_WORDS = {
+    "cap", "and", "or", "the", "for", "on", "in", "at", "end", "one", "two",
+    "so", "to", "be", "are", "is", "of", "it", "by", "with", "this", "that",
+    "yang", "apa", "dan", "atau", "mana", "di", "ke", "dari", "dengan",
+    "untuk", "pada", "ini", "itu", "semua", "koin", "coin", "crypto",
+    "kripto", "harga", "pasar", "market", "token", "terbesar", "terkecil",
+    "tertinggi", "terendah", "paling", "berapa", "kenapa", "mengapa",
+}
+
+
+def pick_coins(index, q):
+    qwords = set(TOKEN_RE.findall(q.lower()))
+    qwords_raw = set(TOKEN_RE.findall(q))
+    found = []
+    for d in index["docs"]:
+        m = d["meta"]
+        sym = (m.get("symbol") or "").lower()
+        name_words = set(TOKEN_RE.findall((m.get("name") or "").lower()))
+        sym_topic = sym in TOPIC_WORDS
+        sym_hit = sym.upper() in qwords_raw or (
+            len(sym) >= 3 and sym not in COMMON_WORDS and not sym_topic and sym in qwords
+        )
+        single_common = len(name_words) == 1 and next(iter(name_words)) in (COMMON_WORDS | TOPIC_WORDS)
+        name_hit = not single_common and bool(name_words) and name_words <= qwords
+        if name_hit or sym_hit:
+            found.append(d)
+    return found
+
+
+EXCHANGE_NAMES = {"binance", "okx", "bybit", "kucoin", "kraken", "coinbase"}
+
+
+def pick_symbol(index, q):
+    """Tentukan simbol koin (mis. BTC) yang ditanyakan untuk query realtime."""
+    coins = pick_coins(index, q)
+    if coins:
+        coins = sorted(coins, key=_cap, reverse=True)
+        m = coins[0]["meta"]
+        return m["symbol"].upper(), m["name"]
+    qwords_raw = set(TOKEN_RE.findall(q))
+    for d in index["docs"]:
+        sym = (d["meta"].get("symbol") or "").upper()
+        if sym and sym in qwords_raw and sym.lower() not in COMMON_WORDS:
+            return sym, d["meta"]["name"]
+    return None, None
+
+
+def pick_exchanges(q):
+    ql = q.lower()
+    chosen = [n.capitalize() if n != "okx" else "OKX"
+              for n in EXCHANGE_NAMES if n in ql]
+    fixed = []
+    for c in chosen:
+        for real in realtime.EXCHANGES:
+            if real.lower() == c.lower():
+                fixed.append(real)
+    return fixed or None
+
+
+def realtime_answer(index, q, stream_obj=None):
+    sym, name = pick_symbol(index, q)
+    if not sym:
+        return ("Sebutkan koin yang ingin dicek harganya secara realtime, "
+                "mis. 'harga BTC realtime' atau 'bandingkan harga ETH di exchange'.")
+    exchanges = pick_exchanges(q)
+    results = realtime.cached_fetch_all(sym, exchanges)
+    cmp = realtime.compare(results)
+    if not cmp:
+        errs = "; ".join(f"{n}: {e}" for n, e in (cmp or {}).get("errors", {}).items()) if cmp else ""
+        return f"Gagal mengambil harga realtime untuk {sym}. {errs}".strip()
+
+    lines = [f"Harga realtime {name} ({sym}) — {cmp['count']} bursa:"]
+    if stream_obj is not None:
+        px = stream_obj.price(sym)
+        if px:
+            lines.append(
+                f"  [live WS Binance] {realtime.fmt_price(px['price'])} "
+                f"(umur {px['age_ms']}ms)"
+            )
+    ranked = sorted(
+        [(n, d) for n, d in cmp["prices"].items()],
+        key=lambda x: x[1]["price"],
+    )
+    for n, d in ranked:
+        chg = d.get("change_pct")
+        chg_s = f", 24j {chg:+.2f}%" if chg is not None else ""
+        vol = d.get("volume")
+        vol_s = f", vol {fmt_usd(vol)}" if vol else ""
+        lines.append(
+            f"- {n}: {realtime.fmt_price(d['price'])} {d['quote']} ({d['latency_ms']}ms){chg_s}{vol_s}"
+        )
+    lines.append("")
+    lines.append(
+        f"Termurah: {cmp['cheapest']['exchange']} {realtime.fmt_price(cmp['cheapest']['price'])} | "
+        f"Termahal: {cmp['priciest']['exchange']} {realtime.fmt_price(cmp['priciest']['price'])}"
+    )
+    lines.append(
+        f"Selisih (spread): {realtime.fmt_price(cmp['spread_abs'])} ({cmp['spread_pct']:.3f}%) | "
+        f"rata-rata {realtime.fmt_price(cmp['avg'])}"
+    )
+    if cmp["spread_pct"] >= 0.5:
+        lines.append(
+            f"Peluang arbitrase: beli di {cmp['cheapest']['exchange']}, "
+            f"jual di {cmp['priciest']['exchange']} (selisih {cmp['spread_pct']:.2f}%, "
+            f"belum termasuk fee & biaya transfer)."
+        )
+    if cmp.get("errors"):
+        lines.append("Tidak tersedia di: " + ", ".join(cmp["errors"].keys()))
+    lines.append(f"\n(sumber: bursa live, {_now_str()})")
+    return "\n".join(lines)
+
+
+def _now_str():
+    import datetime
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ts_str(ms):
+    import datetime
+    if not ms:
+        return ""
+    return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def deriv_answer(index, q):
+    sym, name = pick_symbol(index, q)
+    if not sym:
+        return "Sebutkan koin untuk data derivatif, mis. 'funding rate BTC' atau 'open interest ETH'."
+    try:
+        d = market.cached_derivatives(sym)
+    except Exception as e:
+        return f"Data derivatif {sym} tidak tersedia di Binance Futures ({e})."
+    fr = d["funding_pct"]
+    bias = "long bayar short (sentimen bullish)" if fr > 0 else "short bayar long (sentimen bearish)" if fr < 0 else "netral"
+    lines = [
+        f"Data derivatif {name} ({sym}) — Binance Futures:",
+        f"- Funding rate: {fr:+.4f}% per 8 jam (≈ {d['funding_annual_pct']:+.2f}%/tahun) → {bias}",
+        f"- Mark price: {realtime.fmt_price(d['mark_price'])}",
+        f"- Open interest: {d['open_interest']:,.0f} {sym.replace('USDT','')} "
+        f"({fmt_usd(d['open_interest_usd'])})",
+        f"\n(sumber: fapi.binance.com, {_ts_str(d.get('time'))})",
+    ]
+    return "\n".join(lines)
+
+
+def sentiment_answer(q):
+    limit = 8 if re.search(r"tren|histori|riwayat|minggu|hari", q, re.IGNORECASE) else 1
+    try:
+        fg = market.cached_fear_greed(limit)
+    except Exception as e:
+        return f"Fear & Greed Index tidak tersedia ({e})."
+    lines = [
+        f"Fear & Greed Index: {fg['value']}/100 ({fg['classification']})",
+    ]
+    if fg.get("history"):
+        trend = " → ".join(f"{h['value']}" for h in reversed(fg["history"]))
+        lines.append(f"Tren {len(fg['history'])} periode terakhir (lama→baru): {trend}")
+    lines.append(f"\n(sumber: alternative.me, {_ts_str(fg['timestamp'] * 1000)})")
+    return "\n".join(lines)
+
+
+def tvl_answer(index, q):
+    ql = q.lower()
+    if re.search(r"chain|jaringan|blockchain|jaringan mana|per chain", ql):
+        try:
+            chains = market.cached_chains_tvl(10)
+        except Exception as e:
+            return f"Data TVL chain tidak tersedia ({e})."
+        lines = ["TVL per blockchain (DefiLlama, 10 teratas):"]
+        for c in chains:
+            lines.append(f"- {c['name']}: {fmt_usd(c['tvl'])}")
+        lines.append(f"\n(sumber: DefiLlama)")
+        return "\n".join(lines)
+    slug = None
+    for word in tokenize(q):
+        s = symbols.defillama_slug(word)
+        if s:
+            slug = s
+            break
+    if not slug:
+        coins = pick_coins(index, q)
+        if coins:
+            cid = coins[0]["meta"]["id"]
+            slug = symbols.defillama_slug(cid) or cid
+    if not slug:
+        return ("Sebutkan protokol atau chain untuk TVL, mis. 'TVL Aave', "
+                "'TVL Uniswap', atau 'TVL per chain'.")
+    try:
+        tvl = market.cached_protocol_tvl(slug)
+    except Exception as e:
+        return f"TVL untuk '{slug}' tidak ditemukan di DefiLlama ({e})."
+    return f"TVL {slug}: {fmt_usd(tvl)} ({fmt_big(tvl)}).\n\n(sumber: DefiLlama)"
+
+
+def overview_answer():
+    try:
+        g = market.cached_global_overview()
+    except Exception as e:
+        return f"Ringkasan pasar global tidak tersedia ({e})."
+    try:
+        fg = market.cached_fear_greed(1)
+        fg_s = f"{fg['value']}/100 ({fg['classification']})"
+    except Exception:
+        fg_s = "n/a"
+    chg = g.get("mcap_change_24h")
+    chg_s = f"{chg:+.2f}%" if chg is not None else "n/a"
+    lines = [
+        "Ringkasan pasar crypto global:",
+        f"- Total market cap: {fmt_usd(g['total_mcap_usd'])} ({fmt_big(g['total_mcap_usd'])}), 24j {chg_s}",
+        f"- Volume 24 jam: {fmt_usd(g['total_volume_usd'])}",
+        f"- Dominasi BTC: {g['btc_dominance']:.2f}% | ETH: {g['eth_dominance']:.2f}%",
+        f"- Koin aktif: {g['active_cryptos']:,}",
+        f"- Fear & Greed: {fg_s}",
+        f"\n(sumber: CoinGecko + alternative.me, {_ts_str((g.get('updated_at') or 0) * 1000)})",
+    ]
+    return "\n".join(lines)
+
+
+def movers_answer(q):
+    ql = q.lower()
+    want_loser = bool(re.search(r"loser|turun|dump|anjlok", ql))
+    direction = "losers" if want_loser else "gainers"
+    try:
+        rows = market.cached_top_movers(direction, 7)
+    except Exception as e:
+        return f"Data top movers tidak tersedia ({e})."
+    title = "Top loser 24 jam" if want_loser else "Top gainer 24 jam"
+    lines = [f"{title} (Binance, pair USDT volume >$5jt):"]
+    for r in rows:
+        lines.append(
+            f"- {r['symbol']}: {r['change_pct']:+.2f}%, harga {realtime.fmt_price(r['price'])}, "
+            f"vol {fmt_usd(r['volume_usd'])}"
+        )
+    lines.append(f"\n(sumber: Binance, {_now_str()})")
+    return "\n".join(lines)
+
+
+def orderbook_answer(index, q):
+    sym, name = pick_symbol(index, q)
+    if not sym:
+        return "Sebutkan koin untuk analisis order book, mis. 'likuiditas BTC' atau 'slippage beli ETH 1 juta'."
+    try:
+        book = realtime.cached_order_book(sym)
+    except Exception as e:
+        return f"Order book {sym} tidak tersedia di Binance ({e})."
+    lines = [
+        f"Order book {name} ({sym}) — Binance spot:",
+        f"- Best bid: {realtime.fmt_price(book['best_bid'])} | best ask: {realtime.fmt_price(book['best_ask'])}",
+        f"- Spread: {realtime.fmt_price(book['spread'])} ({book['spread_pct']:.4f}%)",
+        f"- Likuiditas (order book): beli {fmt_usd(book['bid_liquidity_usd'])} | jual {fmt_usd(book['ask_liquidity_usd'])}",
+    ]
+    amounts = re.findall(r"(\d[\d.,]*)\s*(juta|ribu|jt|k|m|million)?", q.lower())
+    notional = None
+    m = re.search(r"(\d[\d.,]*)\s*(juta|jt|million|m)\b", q.lower())
+    if m:
+        notional = float(m.group(1).replace(",", "")) * 1_000_000
+    elif re.search(r"(\d[\d.,]*)\s*(ribu|k)\b", q.lower()):
+        mm = re.search(r"(\d[\d.,]*)\s*(ribu|k)\b", q.lower())
+        notional = float(mm.group(1).replace(",", "")) * 1_000
+    if notional:
+        side = "sell" if re.search(r"jual|sell", q.lower()) else "buy"
+        est = realtime.estimate_slippage(book, notional, side)
+        if est:
+            warn = " (likuiditas order book tidak cukup!)" if est["insufficient"] else ""
+            lines.append(
+                f"- Estimasi market {('jual' if side=='sell' else 'beli')} {fmt_usd(notional)}: "
+                f"harga rata-rata {realtime.fmt_price(est['avg_price'])}, "
+                f"slippage {est['slippage_pct']:+.4f}%{warn}"
+            )
+    lines.append(f"\n(sumber: Binance, {_now_str()})")
+    return "\n".join(lines)
+
+
+
+def _cap(d):
+    v = d["meta"].get("market_cap")
+    return v if v is not None else 0
+
+
+def _chg(d):
+    v = d["meta"].get("price_change_percentage_24h")
+    return v if v is not None else -999
+
+
+def rank_docs(index, q, k):
+    desc = "terkecil" in q.lower() or "terendah" in q.lower() or "paling kecil" in q.lower()
+    docs = sorted(index["docs"], key=_cap, reverse=not desc)
+    return docs[:k]
+
+
+def change_docs(index, q, k):
+    desc = "turun" in q.lower() or "loss" in q.lower() or "anjlok" in q.lower()
+    docs = sorted(index["docs"], key=_chg, reverse=not desc)
+    return docs[:k]
+
+
+def topic_override(q):
+    words = set(TOKEN_RE.findall(q.lower()))
+    topic = words & TOPIC_WORDS
+    market_terms = words & {"market", "cap", "kapitalisasi", "pasar"}
+    return topic and not market_terms
+
+
+class BM25:
+    def __init__(self, docs, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.corpus = [tokenize(d.get("text")) for d in docs]
+        self.N = len(self.corpus)
+        self.doc_len = [len(t) for t in self.corpus]
+        self.avgdl = (sum(self.doc_len) / self.N) if self.N else 0.0
+        df = defaultdict(int)
+        self.tf = []
+        for toks in self.corpus:
+            counts = defaultdict(int)
+            for t in toks:
+                counts[t] += 1
+            self.tf.append(counts)
+            for t in counts:
+                df[t] += 1
+        self.idf = {
+            t: math.log(1 + (self.N - n + 0.5) / (n + 0.5))
+            for t, n in df.items()
+        }
+
+    def scores(self, query):
+        qtoks = tokenize(query)
+        out = [0.0] * self.N
+        for t in qtoks:
+            idf = self.idf.get(t)
+            if idf is None:
+                continue
+            for i in range(self.N):
+                f = self.tf[i].get(t, 0)
+                if not f:
+                    continue
+                denom = f + self.k1 * (1 - self.b + self.b * self.doc_len[i] / self.avgdl)
+                out[i] += idf * (f * (self.k1 + 1)) / denom
+        return out
+
+
+def _minmax(vals):
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-12:
+        return [0.0 for _ in vals]
+    return [(v - lo) / (hi - lo) for v in vals]
+
+
+def hybrid_search(index, embedder, faiss_idx, bm25, q, k, pool=40, rrf_k=60):
+    """Fusi semantic (FAISS) + keyword (BM25) via Reciprocal Rank Fusion.
+
+    RRF menggabungkan dua ranking berdasarkan posisi (rank), bukan skor mentah,
+    jadi tidak perlu menormalisasi/menyetel bobot antar metrik yang skalanya beda.
+    """
+    emb = list(embedder.embed([q]))[0].astype("float32")
+    faiss.normalize_L2(emb.reshape(1, -1))
+    n = len(index["docs"])
+    sscores, sids = faiss_idx.search(emb.reshape(1, -1), min(pool, n))
+    sem_ids = [int(i) for i in sids[0] if i >= 0]
+
+    bm = bm25.scores(q)
+    bm_top = sorted(range(n), key=lambda i: bm[i], reverse=True)[:pool]
+    bm_top = [i for i in bm_top if bm[i] > 0]
+
+    if not sem_ids and not bm_top:
+        return []
+
+    rrf = defaultdict(float)
+    for rank, i in enumerate(sem_ids):
+        rrf[i] += 1.0 / (rrf_k + rank)
+    for rank, i in enumerate(bm_top):
+        rrf[i] += 1.0 / (rrf_k + rank)
+
+    qwords = set(tokenize(q))
+    fused = []
+    for i, base in rrf.items():
+        score = base
+        d = index["docs"][i]
+        cats = set(tokenize(" ".join(d.get("categories") or [])))
+        if cats & qwords:
+            score += 1.0 / rrf_k
+        fused.append((score, d))
+    fused.sort(key=lambda x: x[0], reverse=True)
+    return fused[:k]
+
+
+def category_docs(index, q, k):
+    qwords = set(tokenize(q))
+    topic = qwords & TOPIC_WORDS
+    if not topic:
+        return []
+    asc = "terkecil" in q.lower() or "terendah" in q.lower() or "paling kecil" in q.lower()
+    wanted = set()
+    for t in topic:
+        wanted.update(TOPIC_CATEGORY.get(t, [t]))
+    matched = []
+    for d in index["docs"]:
+        cats = [c.lower() for c in (d.get("categories") or [])]
+        if any(w in cats for w in wanted):
+            matched.append(d)
+    if not matched:
+        for d in index["docs"]:
+            cat_toks = set(tokenize(" ".join(d.get("categories") or [])))
+            if topic & cat_toks:
+                matched.append(d)
+    matched.sort(key=_cap, reverse=not asc)
+    return matched[:k]
+
+
+def semantic_search(index, embedder, faiss_idx, q, k):
+    emb = list(embedder.embed([q]))[0].astype("float32")
+    faiss.normalize_L2(emb.reshape(1, -1))
+    scores, ids = faiss_idx.search(emb.reshape(1, -1), k)
+    qwords = set(TOKEN_RE.findall(q.lower()))
+    boosted = []
+    for s, i in zip(scores[0], ids[0]):
+        if i < 0 or s <= 0:
+            continue
+        d = index["docs"][i]
+        text_words = set(TOKEN_RE.findall((d.get("text") or "").lower()))
+        if text_words & qwords:
+            s += 0.15
+        boosted.append((float(s), d))
+    boosted.sort(key=lambda x: x[0], reverse=True)
+    return boosted
+
+
+def rule_answer(hits, question, index, global_mc=None):
+    q = question.lower()
+    lines = []
+    if total_intent(q) and global_mc is not None:
+        lines.append(f"Total kapitalisasi pasar seluruh crypto: {fmt_usd(global_mc)} ({fmt_big(global_mc)}).")
+        return "\n".join(lines)
+    if topic_override(q) and hits:
+        topic = ", ".join(sorted(set(tokenize(q)) & TOPIC_WORDS))
+        lines.append(f"Koin terkait '{topic}' (diurutkan berdasarkan market cap):")
+        for h in hits:
+            m = h["meta"]
+            cats = ", ".join((h.get("categories") or [])[:3])
+            extra = f" [{cats}]" if cats else ""
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): market cap {fmt_usd(m['market_cap'])}, "
+                f"harga {fmt_usd(m['current_price'])}, peringkat #{m['market_cap_rank']}{extra}"
+            )
+        return "\n".join(lines)
+    if trend_intent(q) and len(hits) == 1 and hits[0].get("history"):
+        m = hits[0]["meta"]
+        lines.append(f"{m['name']} ({m['symbol'].upper()}): {trend_text(hits[0]['history'])}.")
+        return "\n".join(lines)
+    if len(hits) == 1:
+        m = hits[0]["meta"]
+        ch = m.get("price_change_percentage_24h")
+        chs = f"{ch:+.2f}%" if ch is not None else "n/a"
+        lines.append(
+            f"{m['name']} ({m['symbol'].upper()}) menempati peringkat #{m['market_cap_rank']} "
+            f"dengan kapitalisasi pasar {fmt_usd(m['market_cap'])} ({fmt_big(m['market_cap'])}), "
+            f"harga {fmt_usd(m['current_price'])}, volume 24 jam {fmt_usd(m['total_volume'])}, "
+            f"perubahan 24 jam {chs}."
+        )
+        if m.get("ath") is not None:
+            lines.append(f"Harga tertinggi sepanjang masa: {fmt_usd(m['ath'])}.")
+        if hits[0].get("history"):
+            lines.append(trend_text(hits[0]["history"]) + ".")
+    elif re.search(r"(atau|dan|banding|mana)", q) and len(hits) <= 3:
+        ranked = sorted(hits, key=_cap, reverse=True)
+        for h in ranked:
+            m = h["meta"]
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): market cap {fmt_usd(m['market_cap'])} "
+                f"({fmt_big(m['market_cap'])}), peringkat #{m['market_cap_rank']}"
+            )
+        a, b = ranked[0]["meta"], ranked[1]["meta"]
+        lines.append(
+            f"Kesimpulan: {a['name']} ({a['symbol'].upper()}) memiliki kapitalisasi pasar lebih besar "
+            f"daripada {b['name']} ({b['symbol'].upper()})."
+        )
+    elif price_intent(q):
+        if "murah" in q or "cheapest" in q:
+            lines.append("Koin dengan harga termurah:")
+        else:
+            lines.append("Koin dengan harga termahal:")
+        for h in hits:
+            m = h["meta"]
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): harga {fmt_usd(m['current_price'])}, "
+                f"market cap {fmt_usd(m['market_cap'])}, peringkat #{m['market_cap_rank']}"
+            )
+    elif change_intent(q):
+        lines.append("Koin dengan perubahan harga 24 jam " + ("terbesar turun:" if "turun" in q or "loss" in q or "anjlok" in q else "terbesar naik:"))
+        for h in hits:
+            m = h["meta"]
+            ch = m.get("price_change_percentage_24h")
+            chs = f"{ch:+.2f}%" if ch is not None else "n/a"
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): {chs}, harga {fmt_usd(m['current_price'])}, "
+                f"market cap {fmt_usd(m['market_cap'])}"
+            )
+    elif ranking_intent(q) and not topic_override(q):
+        if "terkecil" in q or "terendah" in q or "paling kecil" in q:
+            lines.append("Koin dengan kapitalisasi pasar terkecil:")
+        else:
+            lines.append("Koin dengan kapitalisasi pasar terbesar:")
+        for h in hits:
+            m = h["meta"]
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): peringkat #{m['market_cap_rank']}, "
+                f"market cap {fmt_usd(m['market_cap'])}, harga {fmt_usd(m['current_price'])}"
+            )
+    else:
+        lines.append("Hasil dari data market cap crypto:")
+        for h in hits:
+            m = h["meta"]
+            ch = m.get("price_change_percentage_24h")
+            chs = f"{ch:+.2f}%" if ch is not None else "n/a"
+            lines.append(
+                f"- {m['name']} ({m['symbol'].upper()}): harga {fmt_usd(m['current_price'])}, "
+                f"market cap {fmt_usd(m['market_cap'])}, perubahan 24 jam {chs}"
+            )
+    return "\n".join(lines)
+
+
+def llm_answer(context, question):
+    return llm.synthesize(context, question)
+
+
+def build_context(hits, global_mc=None):
+    parts = []
+    if global_mc is not None:
+        parts.append(f"TOTAL MARKET CAP SEMUA CRYPTO: {fmt_usd(global_mc)} ({fmt_big(global_mc)}).")
+    for i, h in enumerate(hits, 1):
+        m = h["meta"]
+        ch = m.get("price_change_percentage_24h")
+        chs = f"{ch:.2f}%" if ch is not None else "n/a"
+        parts.append(
+            f"[{i}] {m['name']} ({m['symbol'].upper()}) | peringkat #{m['market_cap_rank']} | "
+            f"market cap {fmt_usd(m['market_cap'])} | harga {fmt_usd(m['current_price'])} | "
+            f"volume 24 jam {fmt_usd(m['total_volume'])} | perubahan 24 jam {chs}"
+        )
+        cats = h.get("categories") or []
+        if cats:
+            parts.append(f"    kategori: {', '.join(cats[:6])}")
+        if h.get("history"):
+            parts.append(f"    {trend_text(h['history'])}")
+        text = (h.get("text") or "")
+        desc_lines = [ln for ln in text.split("\n") if len(ln) > 80]
+        if desc_lines:
+            parts.append(f"    deskripsi: {desc_lines[0][:300]}")
+    return "\n".join(parts)
+
+
+def load_index(args):
+    idx_path = Path(args.index)
+    if not idx_path.exists():
+        print("index belum ada, mengambil data dulu...", file=sys.stderr)
+        if not Path(args.data).exists() or not Path(args.history).exists():
+            fetch_data.main()
+        index_mod.main()
+        print("index dibuat", file=sys.stderr)
+    payload = json.loads(idx_path.read_text())
+    matrix = faiss.read_index(str(args.faiss_out))
+    embedder = TextEmbedding(model_name=payload["model"], cache_dir=str(Path("data/models").resolve()), threads=4)
+    bm25 = BM25(payload["docs"])
+    if not Path("data/knowledge.json").exists():
+        try:
+            import knowledge_index
+            knowledge_index.build()
+        except Exception as e:
+            print(f"gagal bangun knowledge index: {e}", file=sys.stderr)
+    return payload, matrix, embedder, bm25
+
+
+def global_total():
+    try:
+        data = json.loads(Path("data/history.json").read_text())
+        g = data.get("__global__")
+        if g and g.get("market_caps"):
+            return g["market_caps"][-1][1]
+    except Exception:
+        pass
+    return None
+
+
+_KNOWLEDGE = None
+
+
+def load_knowledge(embedder):
+    """Muat korpus pengetahuan (lazy, sekali). Return (chunks, faiss_index) atau None."""
+    global _KNOWLEDGE
+    if _KNOWLEDGE is not None:
+        return _KNOWLEDGE
+    kpath = Path("data/knowledge.json")
+    fpath = Path("data/knowledge.faiss")
+    if not kpath.exists() or not fpath.exists():
+        _KNOWLEDGE = (None, None)
+        return _KNOWLEDGE
+    payload = json.loads(kpath.read_text())
+    kidx = faiss.read_index(str(fpath))
+    _KNOWLEDGE = (payload["chunks"], kidx)
+    return _KNOWLEDGE
+
+
+def explain_intent(q):
+    # Pertanyaan soal pergerakan harga live ("kenapa BTC turun") bukan konsep
+    if re.search(r"(kenapa|mengapa|kok).*(harga|naik|turun|pump|dump|anjlok|melonjak)", q, re.IGNORECASE):
+        return False
+    return re.search(
+        r"\bapa itu\b|\bapa sih\b|\bapa yang dimaksud\b|jelaskan|menjelaskan|penjelasan|"
+        r"\bcara kerja\b|bagaimana cara|gimana cara|maksud(nya)?|"
+        r"\bapa bedanya\b|\bbeda(nya)?\b|perbedaan|risiko|aman(kah)?|apakah aman|"
+        r"\bpengertian\b|\bdefinisi\b|\barti\b|\bfungsi\b|untuk apa|adalah apa|"
+        r"\bapa yang terjadi\b|sejarah|kejadian|peristiwa|ceritakan|apa saja",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def knowledge_search(embedder, question, k=3, min_score=0.25):
+    chunks, kidx = load_knowledge(embedder)
+    if not chunks:
+        return []
+    emb = list(embedder.embed([question]))[0].astype("float32")
+    faiss.normalize_L2(emb.reshape(1, -1))
+    n = len(chunks)
+    scores, ids = kidx.search(emb.reshape(1, -1), min(n, 15))
+
+    # Stopword ringan supaya keyword overlap fokus ke istilah bermakna
+    stop = COMMON_WORDS | {"itu", "apa", "yang", "dan", "atau", "jelaskan", "maksud",
+                           "arti", "bedanya", "beda", "cara", "kerja", "kenapa", "mengapa",
+                           "adalah", "definisi", "pengertian", "fungsi", "terjadi", "pada"}
+    qwords = set(tokenize(question)) - stop
+
+    fused = []
+    for s, i in zip(scores[0], ids[0]):
+        if i < 0:
+            continue
+        chunk = chunks[i]
+        title_words = set(tokenize(chunk["title"]))
+        text_words = set(tokenize(chunk["text"]))
+        # Boost kuat bila kata kunci muncul di judul (mis. "Uniswap", "liquid", "staking")
+        title_hits = len(qwords & title_words)
+        text_hits = len(qwords & text_words)
+        score = float(s) + 0.25 * title_hits + 0.05 * text_hits
+        fused.append((score, float(s), chunk))
+    fused.sort(key=lambda x: x[0], reverse=True)
+    out = [(fs, c) for _, fs, c in fused[:k] if fs >= min_score or fused[0][0] > min_score]
+    # Jika kandidat teratas punya keyword match kuat, tetap ambil walau skor semantic rendah
+    if not out and fused:
+        out = [(fused[0][1], fused[0][2])]
+    return out
+
+
+def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=None):
+    hits = knowledge_search(embedder, question, k=3)
+    if not hits:
+        return None
+
+    # Kumpulkan konteks: chunk pengetahuan + data live koin (bila relevan)
+    ctx_parts = [f"[pengetahuan] {h[1]['text'].strip()}" for h in hits]
+    live_line = None
+    sym, name = pick_symbol(index, question)
+    if sym:
+        try:
+            res = realtime.cached_fetch_all(sym, ["Binance"])
+            b = res.get("Binance")
+            if b and "error" not in b:
+                live_line = (
+                    f"Data live {name} ({sym}): {realtime.fmt_price(b['price'])} "
+                    f"(24j {b['change_pct']:+.2f}%) — sumber Binance, {_now_str()}"
+                )
+                ctx_parts.append(f"[data live] {live_line}")
+        except Exception:
+            pass
+
+    if use_llm is None:
+        use_llm = llm.available()
+    if use_llm:
+        try:
+            ans = llm.synthesize("\n\n".join(ctx_parts), question)
+            return ans
+        except Exception as e:
+            print(f"LLM synthesis gagal ({e}), pakai ringkasan ekstraktif.", file=sys.stderr)
+
+    # Fallback ekstraktif (tanpa LLM)
+    lines = [hits[0][1]["text"].strip()]
+    if len(hits) > 1:
+        extras = [h[1]["title"] for h in hits[1:] if h[1]["title"] != hits[0][1]["title"]]
+        if extras:
+            lines.append("\nTopik terkait: " + ", ".join(extras) + ".")
+    if live_line:
+        lines.append("\n" + live_line)
+    lines.append("\n(edukasi, bukan nasihat keuangan — DYOR)")
+    return "\n".join(lines)
+
+
+def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=None):
+    """Router terpadu: pilih tool/sumber terbaik untuk pertanyaan."""
+    # 0. Pertanyaan konsep/edukasi -> korpus pengetahuan (dengan grounding data live)
+    if explain_intent(question):
+        want_llm = args.llm or (not args.rule and llm.available())
+        ans = knowledge_answer(embedder, index, question, matrix, bm25, use_llm=want_llm)
+        if ans:
+            return ans
+
+    # 1. Sumber live non-harga (dicek lebih dulu karena kata kunci spesifik)
+    if overview_intent(question):
+        return overview_answer()
+    if movers_intent(question) and not pick_coins(index, question):
+        return movers_answer(question)
+    if sentiment_intent(question):
+        return sentiment_answer(question)
+    if tvl_intent(question):
+        return tvl_answer(index, question)
+    if deriv_intent(question):
+        return deriv_answer(index, question)
+    if orderbook_intent(question):
+        return orderbook_answer(index, question)
+
+    # 2. Harga realtime lintas bursa
+    if args.realtime or realtime_intent(question) or price_of_coin_intent(index, question):
+        return realtime_answer(index, question, stream_obj)
+
+    # 3. RAG statis (market cap, kategori, tren, dll.)
+    global_mc = global_total()
+    coins = pick_coins(index, question)
+    if topic_override(question):
+        hits = category_docs(index, question, args.k)
+        if not hits:
+            hits = [d for _, d in hybrid_search(index, embedder, matrix, bm25, question, args.k)]
+    elif coins:
+        hits = coins
+    elif total_intent(question):
+        hits = []
+    elif price_intent(question):
+        hits = price_docs(index, question, args.k)
+    elif change_intent(question):
+        hits = change_docs(index, question, args.k)
+    elif ranking_intent(question):
+        hits = rank_docs(index, question, args.k)
+    else:
+        pool_k = max(args.k, 15) if args.rerank else args.k
+        hits = [d for _, d in hybrid_search(index, embedder, matrix, bm25, question, pool_k)]
+        if args.rerank and hits:
+            try:
+                import rerank as rerank_mod
+                hits = rerank_mod.rerank(question, hits, top_k=args.k)
+            except Exception as e:
+                print(f"rerank gagal ({e}), pakai urutan RRF.", file=sys.stderr)
+                hits = hits[:args.k]
+
+    use_llm = args.llm or (not args.rule and llm.available())
+    if use_llm:
+        try:
+            return llm_answer(build_context(hits, global_mc), question)
+        except Exception as e:
+            print(f"LLM gagal ({e}), pakai generator bawaan.", file=sys.stderr)
+    ans = rule_answer(hits, question, index, global_mc)
+    if hits and not (coins and not topic_override(question)) and not total_intent(question):
+        ans += "\n" + "-" * 40 + "\nDokumen yang di-retrieve:"
+        for h in hits:
+            m = h["meta"]
+            ans += f"\n  - {m['name']} ({m['symbol'].upper()}): market cap {fmt_usd(m['market_cap'])}"
+    return ans
+
+
+def watch_mode(index, tokens, interval=2):
+    """Streaming harga live multi-koin di terminal sampai Ctrl+C."""
+    syms = []
+    for tok in tokens:
+        sym, name = pick_symbol(index, tok)
+        if sym and sym not in [s for s, _ in syms]:
+            syms.append((sym, name))
+    if not syms:
+        print("Sebutkan koin untuk dipantau, mis. '--watch BTC ETH SOL'.")
+        return
+    ps = stream.PriceStream([symbols.binance_symbol(s).lower() for s, _ in syms])
+    ps.start()
+    if not ps.wait_ready(6):
+        print(f"Gagal terhubung ke stream Binance.")
+        ps.stop()
+        return
+    names = ", ".join(f"{n} ({s})" for s, n in syms)
+    print(f"Memantau {names} live via Binance WebSocket. Ctrl+C untuk berhenti.\n")
+    last = {}
+    rest_fallback = {}
+    t_start = time.time()
+    try:
+        while True:
+            cells = []
+            for s, _ in syms:
+                px = ps.price(s)
+                if not px:
+                    # WS belum ada tick (koin volume rendah / delisted): fallback REST setelah 3s
+                    if time.time() - t_start > 3:
+                        rp = rest_fallback.get(s)
+                        if rp is None or time.time() - rp[1] > 5:
+                            try:
+                                d = realtime.binance(s)
+                                rest_fallback[s] = (d["price"], time.time())
+                                rp = rest_fallback[s]
+                            except Exception:
+                                rp = None
+                        if rp:
+                            cells.append(f"{s}: {realtime.fmt_price(rp[0])} (REST)")
+                            continue
+                    cells.append(f"{s}: ...")
+                    continue
+                prev = last.get(s)
+                arrow = "=" if prev is None else ("▲" if px["price"] > prev else "▼" if px["price"] < prev else "=")
+                last[s] = px["price"]
+                cells.append(f"{s}: {realtime.fmt_price(px['price'])} {arrow}")
+            print("\r" + " | ".join(cells) + "    ", end="", flush=True)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nberhenti.")
+    finally:
+        ps.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="RAG crypto: RAG statis + data pasar realtime lintas bursa")
+    ap.add_argument("question", nargs="*", help="pertanyaan, mis. 'koin apa market cap terbesar?' atau daftar koin untuk --watch")
+    ap.add_argument("--index", default="data/index.json")
+    ap.add_argument("--data", default="data/coins.json")
+    ap.add_argument("--history", default="data/history.json")
+    ap.add_argument("--faiss-out", default="data/faiss.index")
+    ap.add_argument("--k", type=int, default=5, help="jumlah dokumen yang di-retrieve")
+    ap.add_argument("--llm", action="store_true", help="paksa pakai generator LLM")
+    ap.add_argument("--rule", action="store_true", help="paksa pakai generator rule-based")
+    ap.add_argument("--realtime", action="store_true", help="paksa mode harga realtime lintas exchange")
+    ap.add_argument("--rerank", action="store_true", help="pakai cross-encoder reranker (lebih presisi, lebih lambat)")
+    ap.add_argument("--watch", action="store_true", help="pantau harga live streaming di terminal (bisa multi-koin: --watch BTC ETH SOL)")
+    ap.add_argument("--live", action="store_true", help="tampilkan harga live WS Binance di jawaban realtime")
+    args = ap.parse_args()
+
+    tokens = args.question
+    question = " ".join(tokens).strip()
+    if not question:
+        question = input("Pertanyaan: ").strip()
+        tokens = question.split()
+    if not question:
+        print("pertanyaan kosong")
+        return
+
+    index, matrix, embedder, bm25 = load_index(args)
+
+    if args.watch:
+        watch_mode(index, tokens)
+        return
+
+    stream_obj = None
+    if args.live:
+        sym, _ = pick_symbol(index, question)
+        if sym:
+            stream_obj = stream.PriceStream([symbols.binance_symbol(sym).lower()])
+            stream_obj.start()
+            stream_obj.wait_ready(4)
+
+    print("=" * 60)
+    print(route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj))
+    print("=" * 60)
+
+    if stream_obj is not None:
+        stream_obj.stop()
+
+
+if __name__ == "__main__":
+    main()

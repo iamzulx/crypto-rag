@@ -1,0 +1,5 @@
+{
+  "OPENAI_BASE_URL": "https://api.stepfun.ai/step_plan/v1",
+  "OPENAI_API_KEY": "ISI_API_KEY_DISINI",
+  "OPENAI_MODEL": "step-3.5-flash"
+}
