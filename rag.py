@@ -20,6 +20,8 @@ import market
 import symbols
 import stream
 import history
+import alerts
+import portfolio
 import llm
 from common import TOKEN_RE, tokenize, fmt_usd, fmt_big
 
@@ -110,6 +112,10 @@ def history_intent(q):
 
 def sentiment_intent(q):
     return re.search(r"fear|greed|takut|serakah|sentimen|sentiment|fng|mood pasar", q, re.IGNORECASE) is not None
+
+
+def portfolio_intent(q):
+    return re.search(r"portfolio|portofolio|holding|aset saya|koin saya|nilai investasi|p/?l|profit loss|untung rugi ku", q, re.IGNORECASE) is not None
 
 
 def tvl_intent(q):
@@ -451,6 +457,57 @@ def overview_answer():
         f"- Fear & Greed: {fg_s}",
         f"\n(sumber: CoinGecko + alternative.me, {_ts_str((g.get('updated_at') or 0) * 1000)})",
     ]
+    return "\n".join(lines)
+
+
+def portfolio_price(index, sym):
+    """Harga USD live untuk sebuah simbol (Binance cepat, fallback CoinGecko)."""
+    res = realtime.cached_fetch_all(sym, ["Binance"])
+    b = res.get("Binance")
+    if b and "error" not in b:
+        return b["price"]
+    coin_id = None
+    for d in index["docs"]:
+        if (d["meta"].get("symbol") or "").upper() == sym:
+            coin_id = d["meta"].get("id")
+            break
+    res = realtime.cached_fetch_all(sym, None, coin_id)
+    cmp = realtime.compare(res)
+    return cmp["avg"] if cmp else None
+
+
+def portfolio_answer(index, q):
+    ql = q.lower()
+    m = re.search(r"(tambah|add|set|catat)\s+([\d.]+)\s*([a-z]{2,10})(?:\s*(?:harga|@|at)?\s*([\d.,]+))?", ql)
+    if m:
+        amount = float(m.group(2))
+        sym = m.group(3).upper()
+        cost = float(m.group(4).replace(",", "")) if m.group(4) else None
+        portfolio.add(sym, amount, cost)
+        return f"Portfolio diperbarui: {amount:g} {sym}" + (f" @ {realtime.fmt_price(cost)}" if cost else "") + "."
+    m = re.search(r"(hapus|remove|del)\s+([a-z]{2,10})", ql)
+    if m:
+        portfolio.remove(m.group(2).upper())
+        return f"{m.group(2).upper()} dihapus dari portfolio."
+
+    val = portfolio.valuate(lambda s: portfolio_price(index, s))
+    if not val["rows"]:
+        return ("Portfolio kosong. Tambah holding, mis. 'portfolio tambah 0.5 BTC harga 60000' "
+                "atau 'portfolio tambah 1000 DOGE'.")
+    lines = ["Portfolio kamu:"]
+    for r in val["rows"]:
+        price_s = realtime.fmt_price(r["price"]) if r["price"] else "n/a"
+        value_s = fmt_usd(r["value"]) if r["value"] else "n/a"
+        line = f"- {r['symbol']}: {r['amount']:g} @ {price_s} = {value_s}"
+        if r["alloc_pct"] is not None:
+            line += f" ({r['alloc_pct']:.1f}%)"
+        if r["pl_pct"] is not None:
+            line += f" | P/L {r['pl_pct']:+.2f}%"
+        lines.append(line)
+    lines.append(f"\nTotal nilai: {fmt_usd(val['total'])}")
+    if val["total_pl"] is not None:
+        lines.append(f"Total P/L: {fmt_usd(val['total_pl'])} ({val['total_pl_pct']:+.2f}%) dari modal {fmt_usd(val['total_cost'])}")
+    lines.append(f"\n(harga live, {_now_str()})")
     return "\n".join(lines)
 
 
@@ -901,7 +958,7 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
     return out
 
 
-def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=None):
+def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=None, stream_out=False):
     hits = knowledge_search(embedder, question, k=3)
     if not hits:
         return None
@@ -927,8 +984,13 @@ def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=
         use_llm = llm.available()
     if use_llm:
         try:
-            ans = llm.synthesize("\n\n".join(ctx_parts), question)
-            return ans
+            if stream_out:
+                # cetak langsung token-by-token, kembalikan None (sudah tercetak)
+                for chunk in llm.synthesize_stream("\n\n".join(ctx_parts), question):
+                    print(chunk, end="", flush=True)
+                print()
+                return ""
+            return llm.synthesize("\n\n".join(ctx_parts), question)
         except Exception as e:
             print(f"LLM synthesis gagal ({e}), pakai ringkasan ekstraktif.", file=sys.stderr)
 
@@ -950,11 +1012,15 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
     #    Kecuali bila jelas meminta daftar koin per kategori (topic_override).
     if explain_intent(question) and not topic_override(question):
         want_llm = args.llm or (not args.rule and llm.available())
-        ans = knowledge_answer(embedder, index, question, matrix, bm25, use_llm=want_llm)
-        if ans:
+        stream_out = getattr(args, "stream", False) and want_llm
+        ans = knowledge_answer(embedder, index, question, matrix, bm25,
+                               use_llm=want_llm, stream_out=stream_out)
+        if ans is not None:
             return ans
 
     # 1. Sumber live non-harga (dicek lebih dulu karena kata kunci spesifik)
+    if portfolio_intent(question):
+        return portfolio_answer(index, question)
     if overview_intent(question):
         return overview_answer()
     if movers_intent(question) and not pick_coins(index, question):
@@ -1020,14 +1086,28 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
 
 
 def watch_mode(index, tokens, interval=2):
-    """Streaming harga live multi-koin di terminal sampai Ctrl+C."""
+    """Streaming harga live multi-koin di terminal sampai Ctrl+C.
+
+    Dukungan alert: token seperti 'BTC>65000' atau 'ETH<1800' memicu notifikasi
+    saat kondisi terpenuhi.
+    """
     syms = []
+    alert_conds = {}  # symbol -> (op, target)
     for tok in tokens:
+        m = re.match(r"([A-Za-z]{2,10})\s*(>=|<=|>|<)\s*([\d.,]+)$", tok)
+        if m:
+            sym, name = pick_symbol(index, m.group(1))
+            if sym:
+                op = ">=" if m.group(2) in (">", ">=") else "<="
+                alert_conds[sym] = (op, float(m.group(3).replace(",", "")))
+                if sym not in [s for s, _ in syms]:
+                    syms.append((sym, name))
+            continue
         sym, name = pick_symbol(index, tok)
         if sym and sym not in [s for s, _ in syms]:
             syms.append((sym, name))
     if not syms:
-        print("Sebutkan koin untuk dipantau, mis. '--watch BTC ETH SOL'.")
+        print("Sebutkan koin untuk dipantau, mis. '--watch BTC ETH SOL' atau '--watch BTC>65000'.")
         return
     ps = stream.PriceStream([symbols.binance_symbol(s).lower() for s, _ in syms])
     ps.start()
@@ -1036,15 +1116,21 @@ def watch_mode(index, tokens, interval=2):
         ps.stop()
         return
     names = ", ".join(f"{n} ({s})" for s, n in syms)
-    print(f"Memantau {names} live via Binance WebSocket. Ctrl+C untuk berhenti.\n")
+    print(f"Memantau {names} live via Binance WebSocket. Ctrl+C untuk berhenti.")
+    if alert_conds:
+        conds = ", ".join(f"{s} {op} {realtime.fmt_price(t)}" for s, (op, t) in alert_conds.items())
+        print(f"Alert aktif: {conds}")
+    print()
     last = {}
     rest_fallback = {}
+    fired = set()
     t_start = time.time()
     try:
         while True:
             cells = []
             for s, _ in syms:
                 px = ps.price(s)
+                cur = None
                 if not px:
                     # WS belum ada tick (koin volume rendah / delisted): fallback REST setelah 3s
                     if time.time() - t_start > 3:
@@ -1057,14 +1143,23 @@ def watch_mode(index, tokens, interval=2):
                             except Exception:
                                 rp = None
                         if rp:
-                            cells.append(f"{s}: {realtime.fmt_price(rp[0])} (REST)")
-                            continue
-                    cells.append(f"{s}: ...")
-                    continue
-                prev = last.get(s)
-                arrow = "=" if prev is None else ("▲" if px["price"] > prev else "▼" if px["price"] < prev else "=")
-                last[s] = px["price"]
-                cells.append(f"{s}: {realtime.fmt_price(px['price'])} {arrow}")
+                            cur = rp[0]
+                            cells.append(f"{s}: {realtime.fmt_price(cur)} (REST)")
+                    if cur is None:
+                        cells.append(f"{s}: ...")
+                else:
+                    prev = last.get(s)
+                    cur = px["price"]
+                    arrow = "=" if prev is None else ("▲" if cur > prev else "▼" if cur < prev else "=")
+                    last[s] = cur
+                    cells.append(f"{s}: {realtime.fmt_price(cur)} {arrow}")
+                # cek alert
+                if cur is not None and s in alert_conds and s not in fired:
+                    op, target = alert_conds[s]
+                    if alerts.check(cur, op, target):
+                        fired.add(s)
+                        print(f"\n🔔 ALERT: {s} {op} {realtime.fmt_price(target)} tercapai! "
+                              f"harga sekarang {realtime.fmt_price(cur)}")
             print("\r" + " | ".join(cells) + "    ", end="", flush=True)
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -1128,6 +1223,7 @@ def main():
     ap.add_argument("--watch", action="store_true", help="pantau harga live streaming di terminal (bisa multi-koin: --watch BTC ETH SOL)")
     ap.add_argument("--live", action="store_true", help="tampilkan harga live WS Binance di jawaban realtime")
     ap.add_argument("--chat", action="store_true", help="mode percakapan interaktif dengan memori konteks")
+    ap.add_argument("--stream", action="store_true", help="tampilkan jawaban LLM token-by-token (streaming)")
     args = ap.parse_args()
 
     tokens = args.question
@@ -1159,7 +1255,9 @@ def main():
             stream_obj.wait_ready(4)
 
     print("=" * 60)
-    print(route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj))
+    ans = route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj)
+    if ans:
+        print(ans)
     print("=" * 60)
 
     if stream_obj is not None:

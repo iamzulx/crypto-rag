@@ -34,8 +34,14 @@ Router (deteksi intent)
 **RAG:**
 - Retrieval hybrid: BM25 (keyword) + dense embedding (FAISS), digabung via Reciprocal Rank Fusion
 - Cross-encoder reranker opsional (`--rerank`)
-- Korpus pengetahuan 77+ topik Bahasa Indonesia (konsep, teknologi, kategori, trading, risiko, protokol, strategi, sejarah)
-- Filter kategori koin (defi, meme, AI, stablecoin, layer-1, dll.)
+- Korpus pengetahuan 146+ topik Bahasa Indonesia (konsep, teknologi, kategori, trading, risiko, protokol, strategi, sejarah, jaringan, keamanan, metrik, ekosistem, praktis, protokol lanjutan, regulasi)
+- Filter kategori koin (defi, meme, AI, stablecoin, layer-1, dll.) — 615 koin ter-tag
+
+**Fitur pengguna:**
+- Chat interaktif dengan memori follow-up (default bila tanpa argumen)
+- Watch mode multi-koin dengan **alert harga bersyarat** (`BTC>65000`, `ETH<1800`)
+- **Portfolio tracker** — tambah holding, hitung nilai live, P/L, alokasi
+- **Streaming output LLM** token-by-token (`--stream`)
 
 **LLM synthesis (opsional):**
 - Merangkai konteks (pengetahuan + data live) jadi jawaban natural, grounded, dengan sitasi & disclaimer
@@ -91,8 +97,18 @@ venv/bin/python rag.py --live "harga SOL"          # + harga WS sub-detik
 venv/bin/python rag.py "harga BTC seminggu terakhir"
 venv/bin/python rag.py "tren ETH sebulan terakhir"
 
-# Streaming live di terminal (multi-koin)
-venv/bin/python rag.py --watch BTC ETH SOL
+# Streaming live di terminal (multi-koin + alert)
+venv/bin/python rag.py --watch BTC ETH SOL          # pantau harga
+venv/bin/python rag.py --watch "BTC>65000"          # alert saat tembus 65k
+venv/bin/python rag.py --watch "ETH<1800" SOL       # alert ETH + pantau SOL
+
+# Portfolio tracker
+venv/bin/python rag.py "portfolio tambah 0.5 BTC harga 60000"
+venv/bin/python rag.py "portfolio tambah 2 ETH"
+venv/bin/python rag.py "portfolio"                   # lihat nilai & P/L
+
+# Streaming LLM
+venv/bin/python rag.py --stream "apa itu Hyperliquid"
 
 # Data pasar
 venv/bin/python rag.py "funding rate BTC"
@@ -112,7 +128,8 @@ venv/bin/python rag.py "tren market cap Solana"
 #   --rerank   pakai cross-encoder reranker (lebih presisi, lebih lambat)
 #   --realtime paksa mode harga realtime
 #   --live     tampilkan harga WS Binance di jawaban realtime
-#   --watch    streaming harga live di terminal
+#   --watch    streaming harga live di terminal (dukung alert: BTC>65000)
+#   --stream   tampilkan jawaban LLM token-by-token
 ```
 
 ## Struktur modul
@@ -127,6 +144,8 @@ venv/bin/python rag.py "tren market cap Solana"
 | `stream.py` | Streaming harga Binance WebSocket |
 | `history.py` | Candle OHLC historis + analisis tren (SMA) |
 | `market.py` | Funding rate, OI, TVL, Fear & Greed, overview, movers |
+| `alerts.py` | Parse alert + check kondisi harga |
+| `portfolio.py` | Tracker holding + valuasi live |
 | `symbols.py` | Normalisasi simbol lintas platform |
 | `cache.py` | Cache TTL in-memory |
 | `rerank.py` | Cross-encoder reranker |

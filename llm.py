@@ -77,3 +77,41 @@ def synthesize(context, question, timeout=60):
     )
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"].strip()
+
+
+def synthesize_stream(context, question, timeout=60):
+    """Generator: yield potongan teks jawaban saat diterima (SSE streaming)."""
+    import json as _json
+
+    base = _cfg("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    key = _cfg("OPENAI_API_KEY", "sk-no-key")
+    model = _cfg("OPENAI_MODEL", "gpt-4o-mini")
+    with requests.post(
+        f"{base}/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": f"KONTEKS:\n{context}\n\nPERTANYAAN: {question}"},
+            ],
+            "temperature": 0.2,
+            "stream": True,
+        },
+        timeout=timeout,
+        stream=True,
+    ) as r:
+        r.raise_for_status()
+        for line in r.iter_lines(decode_unicode=True):
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                delta = _json.loads(data)["choices"][0]["delta"]
+                chunk = delta.get("content")
+                if chunk:
+                    yield chunk
+            except Exception:
+                continue
