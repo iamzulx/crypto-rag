@@ -60,3 +60,19 @@ def fmt_big(v):
         if v >= div:
             return f"{v / div:.2f} {unit} dolar"
     return f"{v:,.0f} dolar"
+
+
+def trend_text(hist):
+    """Ringkasan tren market cap 30 hari dari dict history {market_caps: [[t,v],...]}."""
+    if not hist:
+        return ""
+    mcs = [v for _, v in hist.get("market_caps", [])]
+    if not mcs:
+        return ""
+    first, last = mcs[0], mcs[-1]
+    hi, lo = max(mcs), min(mcs)
+    pct = ((last - first) / first * 100) if first else 0
+    return (
+        f"histori market cap 30 hari terakhir: awal {fmt_big(first)}, tertinggi {fmt_big(hi)}, "
+        f"terendah {fmt_big(lo)}, terakhir {fmt_big(last)}, perubahan selama 30 hari {pct:+.1f}%"
+    )

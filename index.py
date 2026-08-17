@@ -7,26 +7,12 @@ import numpy as np
 import faiss
 from fastembed import TextEmbedding
 
-from common import TOKEN_RE, tokenize, fmt_usd, fmt_big
+from common import fmt_usd, fmt_big, trend_text as trend_summary
 
 warnings.filterwarnings("ignore", message=".*mean pooling.*")
 
 MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DIM = 384
-
-
-def trend_summary(history):
-    mcs = [v for _, v in history.get("market_caps", [])]
-    if not mcs:
-        return ""
-    first, last = mcs[0], mcs[-1]
-    hi, lo = max(mcs), min(mcs)
-    pct = ((last - first) / first * 100) if first else 0
-    return (
-        f"histori market cap 30 hari terakhir: awal {fmt_big(first)}, "
-        f"tertinggi {fmt_big(hi)}, terendah {fmt_big(lo)}, terakhir {fmt_big(last)}, "
-        f"perubahan selama 30 hari {pct:+.1f}%"
-    )
 
 
 def doc_text(coin, history, meta=None):

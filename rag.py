@@ -1,7 +1,6 @@
 import argparse
 import json
 import math
-import os
 import re
 import sys
 import time
@@ -10,7 +9,6 @@ from collections import defaultdict
 from pathlib import Path
 
 import faiss
-import requests
 from fastembed import TextEmbedding
 
 import fetch_data
@@ -23,29 +21,16 @@ import history
 import alerts
 import portfolio
 import llm
-from common import TOKEN_RE, tokenize, fmt_usd, fmt_big
+from common import TOKEN_RE, tokenize, fmt_usd, fmt_big, trend_text
 
 warnings.filterwarnings("ignore", message=".*mean pooling.*")
-
-
-def trend_text(history):
-    if not history or not history.get("market_caps"):
-        return ""
-    mcs = [v for _, v in history["market_caps"]]
-    first, last = mcs[0], mcs[-1]
-    hi, lo = max(mcs), min(mcs)
-    pct = ((last - first) / first * 100) if first else 0
-    return (
-        f"histori market cap 30 hari terakhir: awal {fmt_big(first)}, tertinggi {fmt_big(hi)}, "
-        f"terendah {fmt_big(lo)}, terakhir {fmt_big(last)}, perubahan selama 30 hari {pct:+.1f}%"
-    )
 
 
 TOPIC_WORDS = {
     "stablecoin", "defi", "nft", "gaming", "gamefi", "dex", "layer", "chain",
     "scaling", "bridging", "ai", "artificial", "memecoin", "meme", "privacy",
-    "privacy", "oracle", "index", "launchpad", "exchange", "infrastructure",
-    "telegram", "meme", "rwa", "tokenisasi", "web3", "metaverse", "lending",
+    "oracle", "index", "launchpad", "exchange", "infrastructure",
+    "telegram", "rwa", "tokenisasi", "web3", "metaverse", "lending",
     "staking", "yield", "liquid", "wallet", "payments", "mobile", "depin",
 }
 
@@ -413,7 +398,7 @@ def tvl_answer(index, q):
         lines = ["TVL per blockchain (DefiLlama, 10 teratas):"]
         for c in chains:
             lines.append(f"- {c['name']}: {fmt_usd(c['tvl'])}")
-        lines.append(f"\n(sumber: DefiLlama)")
+        lines.append("\n(sumber: DefiLlama)")
         return "\n".join(lines)
     slug = None
     for word in tokenize(q):
@@ -550,7 +535,6 @@ def orderbook_answer(index, q):
         f"- Spread: {realtime.fmt_price(book['spread'])} ({book['spread_pct']:.4f}%)",
         f"- Likuiditas (order book): beli {fmt_usd(book['bid_liquidity_usd'])} | jual {fmt_usd(book['ask_liquidity_usd'])}",
     ]
-    amounts = re.findall(r"(\d[\d.,]*)\s*(juta|ribu|jt|k|m|million)?", q.lower())
     notional = None
     m = re.search(r"(\d[\d.,]*)\s*(juta|jt|million|m)\b", q.lower())
     if m:
@@ -1118,7 +1102,7 @@ def watch_mode(index, tokens, interval=2):
     ps = stream.PriceStream([symbols.binance_symbol(s).lower() for s, _ in syms])
     ps.start()
     if not ps.wait_ready(6):
-        print(f"Gagal terhubung ke stream Binance.")
+        print("Gagal terhubung ke stream Binance.")
         ps.stop()
         return
     names = ", ".join(f"{n} ({s})" for s, n in syms)
