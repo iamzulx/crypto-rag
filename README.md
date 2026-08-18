@@ -58,6 +58,10 @@ venv/bin/pip install requests numpy faiss-cpu fastembed websocket-client
 venv/bin/python fetch_data.py
 venv/bin/python index.py
 venv/bin/python knowledge_index.py
+
+# (opsional) perkaya kategori koin dari CoinGecko (defi, meme, AI, gaming, dll)
+venv/bin/python enrich_categories.py --pages 1
+venv/bin/python index.py            # rebuild index dengan kategori baru
 ```
 
 ### Konfigurasi LLM (opsional)
@@ -132,6 +136,68 @@ venv/bin/python rag.py "tren market cap Solana"
 #   --stream   tampilkan jawaban LLM token-by-token
 ```
 
+## Referensi Command Lengkap
+
+### Script setup / data
+| Command | Fungsi |
+|---|---|
+| `python fetch_data.py` | Ambil data koin (market cap, harga, histori) dari CoinGecko |
+| `python fetch_data.py --fresh` | Paksa ambil ulang walau cache masih segar |
+| `python fetch_data.py --limit 1000 --history 50` | Atur jumlah koin & kedalaman histori |
+| `python index.py` | Bangun embedding + FAISS index koin |
+| `python knowledge_index.py` | Bangun FAISS index korpus pengetahuan |
+| `python enrich_categories.py --pages 1` | Perkaya kategori koin per-kategori CoinGecko |
+
+### rag.py — flag CLI
+| Flag | Fungsi | Default |
+|---|---|---|
+| `--chat` | Mode percakapan interaktif dengan memori follow-up | aktif bila tanpa argumen |
+| `--rule` | Paksa jawaban ekstraktif (tanpa LLM) | off |
+| `--llm` | Paksa pakai LLM synthesis | auto bila config ada |
+| `--stream` | Output LLM token-by-token (SSE) | off |
+| `--rerank` | Cross-encoder reranker (presisi tinggi, lebih lambat) | off |
+| `--realtime` | Paksa mode harga realtime lintas bursa | off |
+| `--live` | Tampilkan harga WS Binance di jawaban realtime | off |
+| `--watch` | Streaming harga live di terminal (multi-koin + alert) | off |
+| `--k N` | Jumlah dokumen yang di-retrieve | 5 |
+| `--index PATH` | Lokasi file index koin | `data/index.json` |
+| `--data PATH` | Lokasi file data koin | `data/coins.json` |
+| `--history PATH` | Lokasi file histori | `data/history.json` |
+| `--faiss-out PATH` | Lokasi FAISS index | `data/faiss.index` |
+
+### Contoh per kategori intent
+| Kategori | Contoh command |
+|---|---|
+| Konsep/edukasi | `python rag.py "apa itu Bitcoin"` · `"jelaskan proof of stake"` · `"apa itu MEV"` |
+| Harga realtime | `python rag.py "harga BTC sekarang"` · `"bandingkan harga ETH di semua exchange"` |
+| Harga live WS | `python rag.py --live "harga SOL"` |
+| Tren historis | `python rag.py "harga BTC seminggu terakhir"` · `"tren ETH sebulan"` |
+| Derivatif | `python rag.py "funding rate BTC"` · `"open interest ETH"` |
+| Order book | `python rag.py "likuiditas BTC"` · `"slippage beli BTC 5 juta"` |
+| Sentimen | `python rag.py "fear and greed index"` · `"tren sentimen seminggu"` |
+| TVL / DeFi | `python rag.py "TVL Aave"` · `"TVL per chain"` |
+| Overview pasar | `python rag.py "ringkasan pasar crypto"` · `"dominasi BTC"` |
+| Top movers | `python rag.py "top gainer hari ini"` · `"top loser"` |
+| Kategori koin | `python rag.py "koin defi terbesar"` · `"koin meme"` · `"koin AI"` · `"koin RWA"` |
+| RAG statis | `python rag.py "koin market cap terbesar"` · `"tren market cap Solana"` |
+| Watch + alert | `python rag.py --watch BTC ETH SOL` · `--watch "BTC>65000"` · `--watch "ETH<1800"` |
+| Portfolio | `python rag.py "portfolio tambah 0.5 BTC harga 60000"` · `"portfolio"` · `"portfolio hapus BTC"` |
+
+### Environment variable
+| Variabel | Fungsi |
+|---|---|
+| `OPENAI_BASE_URL` | Endpoint LLM (OpenAI-compatible). Menang atas config.json |
+| `OPENAI_API_KEY` | API key LLM |
+| `OPENAI_MODEL` | Nama model (mis. `step-3.5-flash`) |
+| `CRYPTO_RAG_DEBUG=1` | Tampilkan log error WebSocket ke stderr |
+
+## Tips Performa
+
+- **Startup ~15-17 detik** per run one-shot didominasi loading model embedding. Untuk banyak pertanyaan, pakai **mode `--chat`**: model di-load sekali, tiap pertanyaan berikutnya 0.1-1 detik.
+- **Data live di-cache** dengan TTL pendek (harga 3s, funding/overview 30-60s, TVL 5m). Panggilan berulang koin yang sama hampir instan.
+- **LLM synthesis** menambah 8-9 detik (latency API). Pakai `--stream` agar jawaban mulai tampil lebih cepat, atau `--rule` untuk jawaban instan tanpa LLM.
+- Query non-semantik (harga, funding, TVL, kategori, market cap) tidak butuh LLM dan sangat cepat setelah warm.
+
 ## Struktur modul
 
 | File | Fungsi |
@@ -150,7 +216,8 @@ venv/bin/python rag.py "tren market cap Solana"
 | `cache.py` | Cache TTL in-memory |
 | `rerank.py` | Cross-encoder reranker |
 | `llm.py` | Sintesis jawaban via LLM (OpenAI-compatible) |
-| `common.py` | Util format & tokenisasi |
+| `common.py` | Util format, tokenisasi, HTTP helper (retry+429), trend_text |
+| `enrich_categories.py` | Perkaya kategori koin per-kategori CoinGecko |
 | `knowledge/*.md` | Korpus pengetahuan crypto (Bahasa Indonesia) |
 
 ## Sumber data
