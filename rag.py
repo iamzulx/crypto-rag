@@ -590,7 +590,7 @@ def topic_override(q):
     kl = q.lower()
     if re.search(r"apa itu|apa sih|jelaskan|cara kerja|bagaimana|pengertian|definisi|maksud|fungsi",
                  kl, re.IGNORECASE):
-        if "koin" not in kl and "token" not in kl and "coin" not in kl:
+        if not re.search(r"\bkoin\b|\btoken\b|\bcoin\b", kl):
             return False
     return True
 
@@ -929,7 +929,6 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
     emb = list(embedder.embed([question]))[0].astype("float32")
     faiss.normalize_L2(emb.reshape(1, -1))
     n = len(chunks)
-    scores, ids = kidx.search(emb.reshape(1, -1), min(n, 15))
 
     # Stopword ringan supaya keyword overlap fokus ke istilah bermakna
     stop = COMMON_WORDS | {"itu", "apa", "yang", "dan", "atau", "jelaskan", "maksud",
@@ -937,23 +936,60 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
                            "adalah", "definisi", "pengertian", "fungsi", "terjadi", "pada"}
     qwords = set(tokenize(question)) - stop
 
-    fused = []
-    for s, i in zip(scores[0], ids[0]):
-        if i < 0:
+    # Precompute: untuk tiap kata query, di chunk mana muncul + document frequency.
+    word_chunks = {w: [] for w in qwords}
+    for i, chunk in enumerate(chunks):
+        text_words = set(tokenize(chunk["text"]))
+        for w in qwords:
+            if w in text_words:
+                word_chunks[w].append(i)
+    # Istilah langka (<=2 chunk) = kandidat jawaban yang sangat spesifik
+    rare = {w for w, idxs in word_chunks.items() if len(idxs) <= 2}
+    rare_chunks = {idx for w in rare for idx in word_chunks[w]}
+
+    # 1) Scan keyword atas SELURUH korpus — istilah langka (contango, paymaster)
+    #    yang tidak muncul di top-N semantik tetap bisa diloloskan.
+    kw_matches = []  # (score_boost, semantic_score, chunk, i)
+    for i, chunk in enumerate(chunks):
+        title_words = set(tokenize(chunk["title"]))
+        text_words = set(tokenize(chunk["text"]))
+        title_hits = len(qwords & title_words)
+        text_hits = len(qwords & text_words)
+        if not title_hits and not text_hits:
+            continue
+        boost = 0.5 * title_hits + 0.05 * text_hits
+        if i in rare_chunks:
+            boost += 1.0  # istilah spesifik unik di chunk ini
+        kw_matches.append((boost, 0.0, chunk, i))
+
+    # 2) Semantic candidates (FAISS)
+    sem_pool = min(n, 30)
+    scores, ids = kidx.search(emb.reshape(1, -1), sem_pool)
+
+    # Gabungkan: semantic index -> simpan skor, lalu untuk kandidat semantic
+    # juga tambahkan boost keyword bila punya.
+    sem_idx = {int(i): float(s) for s, i in zip(scores[0], ids[0]) if i >= 0}
+    combined = []
+    covered = set()
+    for boost, _, chunk, i in kw_matches:
+        covered.add(i)
+        combined.append((boost + sem_idx.get(i, 0.0), sem_idx.get(i, 0.0), chunk))
+    for i, s in sem_idx.items():
+        if i in covered:
             continue
         chunk = chunks[i]
         title_words = set(tokenize(chunk["title"]))
         text_words = set(tokenize(chunk["text"]))
-        # Boost kuat bila kata kunci muncul di judul (mis. "Uniswap", "liquid", "staking")
-        title_hits = len(qwords & title_words)
-        text_hits = len(qwords & text_words)
-        score = float(s) + 0.25 * title_hits + 0.05 * text_hits
-        fused.append((score, float(s), chunk))
-    fused.sort(key=lambda x: x[0], reverse=True)
-    out = [(fs, c) for _, fs, c in fused[:k] if fs >= min_score or fused[0][0] > min_score]
-    # Jika kandidat teratas punya keyword match kuat, tetap ambil walau skor semantic rendah
-    if not out and fused:
-        out = [(fused[0][1], fused[0][2])]
+        boost = 0.5 * len(qwords & title_words) + 0.05 * len(qwords & text_words)
+        if i in rare_chunks:
+            boost += 1.0
+        combined.append((s + boost, s, chunk))
+
+    if not combined:
+        return []
+
+    combined.sort(key=lambda x: x[0], reverse=True)
+    out = [(max(s, min_score), c) for _, s, c in combined[:k]]
     return out
 
 
