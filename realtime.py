@@ -24,7 +24,7 @@ def fmt_price(v):
 
 
 def _get(url):
-    return http_get(url)
+    return http_get(url, fast=True)
 
 
 def binance(base, quote="USDT"):

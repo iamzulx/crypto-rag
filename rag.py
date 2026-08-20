@@ -917,9 +917,35 @@ def explain_intent(q):
         r"\bcara kerja\b|bagaimana cara|gimana cara|maksud(nya)?|"
         r"\bapa bedanya\b|\bbeda(nya)?\b|perbedaan|risiko|aman(kah)?|apakah aman|"
         r"\bpengertian\b|\bdefinisi\b|\barti\b|\bfungsi\b|untuk apa|adalah apa|"
-        r"\bapa yang terjadi\b|sejarah|kejadian|peristiwa|ceritakan|apa saja",
+        r"\bapa yang terjadi\b|sejarah|kejadian|peristiwa|ceritakan|apa saja|"
+        r"\bstabil\b|naik turun|halal|legal|sah\b|boleh",
         q, re.IGNORECASE,
     ) is not None
+
+
+def _has_coins(index, q):
+    return bool(pick_coins(index, q))
+
+
+def refuse_intent(q):
+    """Pertanyaan opini/prediksi/nasihat yang TIDAK boleh dijawab dari data."""
+    return re.search(
+        r"(anjuran|sarankah|harus beli|boleh beli|baiknya beli|beli atau enggak|"
+        r"worth|worth it|untung|gak untung|rugi gak|lebih bagus|bagus mana|"
+        r"kapan (naik|turun|pump|dump|bangkit|recover)|prediksi|ramalan|"
+        r"nanti (naik|turun|berap|gimana)|bakal naik|akan naik|akan turun|"
+        r"target harga|future|masa depan|untuk pemula|paling bagus|bagus gak|"
+        r"bagus enggak|aman gak|aman enggak|lebih aman|recommended|rekomendasi)",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def ambiguous_intent(q):
+    """Query sangat pendek/umum yang tidak menunjuk koin, topik, atau intent jelas."""
+    words = TOKEN_RE.findall(q.lower())
+    if len(words) <= 3:
+        return True
+    return re.search(r"^(berapa|gimana|bagaimana|mana|kapan|apa|kenapa)\b.*$", q, re.IGNORECASE) is not None
 
 
 def knowledge_search(embedder, question, k=3, min_score=0.25):
@@ -935,6 +961,17 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
                            "arti", "bedanya", "beda", "cara", "kerja", "kenapa", "mengapa",
                            "adalah", "definisi", "pengertian", "fungsi", "terjadi", "pada"}
     qwords = set(tokenize(question)) - stop
+    # Alias ejaan umum (salah ketik populer): kontango->contango, dll.
+    SPELL_ALIAS = {
+        "kontango": "contango",
+        "defi": "defi",
+        "portofolio": "portfolio",
+        "volatilitas": "volatilitas",
+    }
+    for miss, correct in SPELL_ALIAS.items():
+        if miss in qwords and correct not in qwords:
+            qwords.discard(miss)
+            qwords.add(correct)
 
     # Precompute: untuk tiap kata query, di chunk mana muncul + document frequency.
     word_chunks = {w: [] for w in qwords}
@@ -1043,8 +1080,15 @@ def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=
 
 def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=None):
     """Router terpadu: pilih tool/sumber terbaik untuk pertanyaan."""
-    # 0. Pertanyaan konsep/edukasi -> korpus pengetahuan (dengan grounding data live)
-    #    Kecuali bila jelas meminta daftar koin per kategori (topic_override).
+    # 0a. Pertanyaan opini/prediksi/nasihat -> tolak dengan sopan (anti-opini)
+    if refuse_intent(question):
+        return ("Saya tidak memberikan nasihat investasi, prediksi harga, atau "
+                "rekomendasi beli/jual. Saya bisa bantu dengan data pasar realtime, "
+                "tren historis, dan penjelasan konsep — mis. 'harga BTC sekarang' "
+                "atau 'tren ETH seminggu terakhir'.")
+
+    # 0b. Pertanyaan konsep/edukasi -> korpus pengetahuan (dengan grounding data live)
+    #     Kecuali bila jelas meminta daftar koin per kategori (topic_override).
     if explain_intent(question) and not topic_override(question):
         want_llm = args.llm or (not args.rule and llm.available())
         stream_out = getattr(args, "stream", False) and want_llm
@@ -1095,6 +1139,12 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
     elif ranking_intent(question):
         hits = rank_docs(index, question, args.k)
     else:
+        # Ambigu: pertanyaan umum tanpa koin/topik jelas -> minta klarifikasi
+        # alih-alih menebak dan menampilkan koin acak.
+        if ambiguous_intent(question):
+            return ("Pertanyaan kurang jelas. Coba sebutkan koin atau topik, mis. "
+                    "'harga BTC sekarang', 'apa itu stablecoin', 'koin defi terbesar', "
+                    "atau 'ringkasan pasar crypto'.")
         pool_k = max(args.k, 15) if args.rerank else args.k
         hits = [d for _, d in hybrid_search(index, embedder, matrix, bm25, question, pool_k)]
         if args.rerank and hits:

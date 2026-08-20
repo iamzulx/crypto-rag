@@ -10,7 +10,7 @@ from common import http_get
 
 def klines(base, interval="1d", limit=30, quote="USDT"):
     sym = f"{base}{quote}".upper()
-    raw = http_get(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
+    raw = http_get(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}", fast=True)
     if not isinstance(raw, list):
         raise ValueError(f"respons klines tak terduga untuk {sym}")
     out = []

@@ -14,7 +14,7 @@ BINANCE_FAPI = "https://fapi.binance.com/fapi/v1"
 
 
 def _get(url):
-    return http_get(url)
+    return http_get(url, fast=True)
 
 
 def _f(v, default=0.0):
