@@ -580,10 +580,19 @@ def change_docs(index, q, k):
 
 
 def topic_override(q):
+    # Hanya untuk permintaan daftar koin per topik ("koin defi terbesar", "koin meme").
+    # Query konsep ("apa itu staking", "jelaskan exchange reserve") TIDAK dikenali
+    # sebagai topik koin walau mengandung kata topik.
     words = set(TOKEN_RE.findall(q.lower()))
     topic = words & TOPIC_WORDS
-    market_terms = words & {"market", "cap", "kapitalisasi", "pasar"}
-    return topic and not market_terms
+    if not topic:
+        return False
+    kl = q.lower()
+    if re.search(r"apa itu|apa sih|jelaskan|cara kerja|bagaimana|pengertian|definisi|maksud|fungsi",
+                 kl, re.IGNORECASE):
+        if "koin" not in kl and "token" not in kl and "coin" not in kl:
+            return False
+    return True
 
 
 class BM25:
