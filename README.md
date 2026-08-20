@@ -30,6 +30,7 @@ Router (deteksi intent)
 - TVL protokol & per-chain (DefiLlama)
 - Fear & Greed Index (+tren)
 - Ringkasan pasar global (total mcap, dominasi BTC/ETH) + top gainer/loser
+- **On-chain live**: fee & mempool Bitcoin (Mempool.space), hashrate/transaksi jaringan BTC, supply stablecoin (DefiLlama), supply SOL (RPC)
 
 **RAG:**
 - Retrieval hybrid: BM25 (keyword) + dense embedding (FAISS), digabung via Reciprocal Rank Fusion
@@ -176,6 +177,7 @@ venv/bin/python rag.py "tren market cap Solana"
 | Order book | `python rag.py "likuiditas BTC"` · `"slippage beli BTC 5 juta"` |
 | Sentimen | `python rag.py "fear and greed index"` · `"tren sentimen seminggu"` |
 | TVL / DeFi | `python rag.py "TVL Aave"` · `"TVL per chain"` |
+| On-chain | `python rag.py "fee bitcoin"` · `"hashrate jaringan bitcoin"` · `"supply stablecoin"` · `"supply sol"` |
 | Overview pasar | `python rag.py "ringkasan pasar crypto"` · `"dominasi BTC"` |
 | Top movers | `python rag.py "top gainer hari ini"` · `"top loser"` |
 | Kategori koin | `python rag.py "koin defi terbesar"` · `"koin meme"` · `"koin AI"` · `"koin RWA"` |
@@ -210,6 +212,7 @@ venv/bin/python rag.py "tren market cap Solana"
 | `stream.py` | Streaming harga Binance WebSocket |
 | `history.py` | Candle OHLC historis + analisis tren (SMA) |
 | `market.py` | Funding rate, OI, TVL, Fear & Greed, overview, movers |
+| `onchain.py` | On-chain live: fee/mempool BTC, hashrate, stablecoin & SOL supply |
 | `alerts.py` | Parse alert + check kondisi harga |
 | `portfolio.py` | Tracker holding + valuasi live |
 | `symbols.py` | Normalisasi simbol lintas platform |
@@ -226,8 +229,10 @@ venv/bin/python rag.py "tren market cap Solana"
 |---|---|---|
 | Binance (REST + WS) | harga spot, order book, funding, OI | tidak |
 | OKX, Bybit, KuCoin, Kraken, Coinbase | harga spot | tidak |
-| DefiLlama | TVL protokol & chain | tidak |
+| DefiLlama | TVL protokol & chain, supply stablecoin | tidak |
 | alternative.me | Fear & Greed Index | tidak |
+| Mempool.space + Blockchain.info | fee/mempool BTC, hashrate, transaksi | tidak |
+| Solana RPC | supply SOL | tidak |
 | CoinGecko | market cap, kategori, histori, global | tidak (free tier) |
 
 ## Catatan

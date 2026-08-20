@@ -20,6 +20,7 @@ import stream
 import history
 import alerts
 import portfolio
+import onchain
 import llm
 from common import TOKEN_RE, tokenize, fmt_usd, fmt_big, trend_text
 
@@ -100,7 +101,7 @@ def sentiment_intent(q):
 
 
 def portfolio_intent(q):
-    return re.search(r"portfolio|portofolio|holding|aset saya|koin saya|nilai investasi|p/?l|profit loss|untung rugi ku", q, re.IGNORECASE) is not None
+    return re.search(r"portfolio|portofolio|holding|aset saya|koin saya|nilai investasi|\bp/?l\b|profit loss|untung rugi ku", q, re.IGNORECASE) is not None
 
 
 def tvl_intent(q):
@@ -120,6 +121,16 @@ def movers_intent(q):
     return re.search(
         r"top gainer|top loser|gainer|loser|pump|dump|movers|"
         r"paling naik|paling turun|naik terbanyak|turun terbanyak|melonjak|anjlok",
+        q, re.IGNORECASE,
+    ) is not None
+
+
+def onchain_intent(q):
+    return re.search(
+        r"mempool|fee bitcoin|fee btc|gas fee|hashrate|hash rate|"
+        r"transaksi per hari|tx per hari|jaringan bitcoin|bitcoin network|"
+        r"onchain|on-chain|stablecoin supply|supply stablecoin|"
+        r"jumlah stablecoin|supply sol|solana supply|difficulty|kesulitan (tambang|mining)",
         q, re.IGNORECASE,
     ) is not None
 
@@ -419,6 +430,78 @@ def tvl_answer(index, q):
     except Exception as e:
         return f"TVL untuk '{slug}' tidak ditemukan di DefiLlama ({e})."
     return f"TVL {slug}: {fmt_usd(tvl)} ({fmt_big(tvl)}).\n\n(sumber: DefiLlama)"
+
+
+def onchain_answer(q):
+    ql = q.lower()
+    if re.search(r"stablecoin supply|supply stablecoin|jumlah stablecoin", ql):
+        try:
+            s = onchain.cached_stablecoin_supply()
+        except Exception as e:
+            return f"Data supply stablecoin tidak tersedia ({e})."
+        lines = [
+            f"Total supply stablecoin: {fmt_usd(s['total_usd'])} ({fmt_big(s['total_usd'])}).",
+            "Terbesar:",
+        ]
+        for a in s["assets"]:
+            lines.append(
+                f"- {a['name']} ({a['symbol']}): {fmt_usd(a['supply_usd'])}"
+            )
+        lines.append("\n(sumber: DefiLlama, live)")
+        return "\n".join(lines)
+
+    if re.search(r"supply sol|solana supply", ql):
+        try:
+            sol = onchain.cached_solana_supply()
+        except Exception as e:
+            return f"Data supply SOL tidak tersedia ({e})."
+        return (
+            f"Supply SOL (Solana):\n"
+            f"- Circulating: {sol['circulating']:,.0f} SOL\n"
+            f"- Non-circulating: {sol['non_circulating']:,.0f} SOL\n"
+            f"- Total: {sol['total']:,.0f} SOL\n"
+            f"\n(sumber: Solana RPC, live)"
+        )
+
+    # BTC fee / mempool / network
+    try:
+        fees = onchain.cached_btc_fees()
+        mem = onchain.cached_btc_mempool()
+        net = onchain.cached_btc_network()
+    except Exception as e:
+        return f"Data on-chain Bitcoin tidak tersedia ({e})."
+
+    lines = []
+    if re.search(r"mempool|fee bitcoin|fee btc|gas fee|biaya", ql):
+        lines.append(
+            f"Fee Bitcoin real-time (sat/vB): fastest {fees['fastest']}, "
+            f"half-hour {fees['half_hour']}, hour {fees['hour']}, economy {fees['economy']}"
+        )
+        if mem.get("tx_count") is not None:
+            lines.append(
+                f"Mempool: {mem['tx_count']:,} transaksi pending "
+                f"({mem['vsize']/1e6:.1f} MB)"
+            )
+        lines.append("(sumber: Mempool.space, live)")
+    elif re.search(r"hashrate|hash rate|difficulty|kesulitan|jaringan", ql):
+        lines.append(
+            f"Jaringan Bitcoin:\n"
+            f"- Hashrate: {net['hashrate_th_s']/1e9:.0f} EH/s\n"
+            f"- Transaksi 24 jam: {net['tx_daily']:,} (~{net['tx_per_sec']:.1f}/detik)\n"
+            f"- Total BTC beredar: {net['total_btc']/1e6:.2f} juta BTC\n"
+            f"- Market cap: {fmt_usd(net['market_cap_usd'])}\n"
+            f"\n(sumber: Blockchain.info, live)"
+        )
+    else:
+        lines.append(
+            f"On-chain Bitcoin:\n"
+            f"- Hashrate: {net['hashrate_th_s']/1e9:.0f} EH/s\n"
+            f"- Transaksi 24 jam: {net['tx_daily']:,}\n"
+            f"- Fee real-time: fastest {fees['fastest']} sat/vB, economy {fees['economy']} sat/vB\n"
+            f"- Mempool: {mem['tx_count']:,} transaksi pending\n"
+            f"\n(sumber: Blockchain.info + Mempool.space, live)"
+        )
+    return "\n".join(lines)
 
 
 def overview_answer():
@@ -1112,6 +1195,8 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
         return deriv_answer(index, question)
     if orderbook_intent(question):
         return orderbook_answer(index, question)
+    if onchain_intent(question):
+        return onchain_answer(question)
 
     # 1b. Tren harga historis (candle) — sebelum realtime agar "harga BTC seminggu" tepat
     if history_intent(question):
