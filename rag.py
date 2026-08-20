@@ -127,10 +127,11 @@ def movers_intent(q):
 
 def onchain_intent(q):
     return re.search(
-        r"mempool|fee bitcoin|fee btc|gas fee|hashrate|hash rate|"
-        r"transaksi per hari|tx per hari|jaringan bitcoin|bitcoin network|"
-        r"onchain|on-chain|stablecoin supply|supply stablecoin|"
-        r"jumlah stablecoin|supply sol|solana supply|difficulty|kesulitan (tambang|mining)",
+        r"mempool|fee bitcoin|fee btc|gas fee|gas ethereum|gas eth|fee ethereum|fee eth|"
+        r"hashrate|hash rate|transaksi per hari|tx per hari|jaringan bitcoin|bitcoin network|"
+        r"onchain|on-chain|stablecoin supply|supply stablecoin|jumlah stablecoin|"
+        r"supply sol|solana supply|epoch sol|solana epoch|inflasi sol|"
+        r"halving|difficulty|kesulitan (tambang|mining)|dex volume|volume dex|volume defi",
         q, re.IGNORECASE,
     ) is not None
 
@@ -461,6 +462,67 @@ def onchain_answer(q):
             f"- Non-circulating: {sol['non_circulating']:,.0f} SOL\n"
             f"- Total: {sol['total']:,.0f} SOL\n"
             f"\n(sumber: Solana RPC, live)"
+        )
+
+    if re.search(r"epoch sol|solana epoch|inflasi sol|inflation sol|progress epoch", ql):
+        try:
+            e = onchain.cached_solana_epoch()
+        except Exception as ex:
+            return f"Data epoch Solana tidak tersedia ({ex})."
+        return (
+            f"Epoch Solana:\n"
+            f"- Epoch #{e['epoch']} (progress {e['progress_pct']}%)\n"
+            f"- Slot: {e['slot_index']:,}/{e['slots_in_epoch']:,}\n"
+            f"- Inflasi tahunan: {e['inflation_annual_pct']:.2f}%\n"
+            f"\n(sumber: Solana RPC, live)"
+        )
+
+    if re.search(r"gas eth|gas ethereum|fee eth|fee ethereum|ethereum gas", ql):
+        try:
+            g = onchain.cached_eth_gas()
+        except Exception as ex:
+            return f"Data gas Ethereum tidak tersedia ({ex})."
+        return (
+            f"Gas Ethereum (EIP-1559):\n"
+            f"- Gas price: {g['gas_price_gwei']} gwei\n"
+            f"- Base fee: {g['base_fee_gwei']} gwei\n"
+            f"- Priority fee (tip): {g['priority_fee_gwei']} gwei\n"
+            f"\n(sumber: PublicNode RPC, live)"
+        )
+
+    if re.search(r"dex volume|volume dex|volume defi", ql):
+        try:
+            d = onchain.cached_dex_volume()
+        except Exception as ex:
+            return f"Data volume DEX tidak tersedia ({ex})."
+        chg1 = f"{d['change_1d']:+.1f}%" if d.get("change_1d") is not None else "n/a"
+        chg7 = f"{d['change_7d']:+.1f}%" if d.get("change_7d") is not None else "n/a"
+        lines = [
+            f"Volume DEX 24 jam: {fmt_usd(d['total_24h'])} ({fmt_big(d['total_24h'])}), 1d {chg1}, 7d {chg7}.",
+            "Terbesar:",
+        ]
+        for p in d["top"]:
+            c = f" ({p['change_1d']:+.1f}%)" if p.get("change_1d") is not None else ""
+            lines.append(f"- {p['name']}: {fmt_usd(p['volume_24h'])}{c}")
+        lines.append("\n(sumber: DefiLlama, live)")
+        return "\n".join(lines)
+
+    if re.search(r"halving|difficulty|difficult", ql):
+        try:
+            d = onchain.cached_btc_difficulty()
+        except Exception as ex:
+            return f"Data difficulty Bitcoin tidak tersedia ({ex})."
+        import datetime
+        eta = datetime.datetime.fromtimestamp(d["retarget_date"]/1000).strftime("%Y-%m-%d")
+        return (
+            f"Difficulty Bitcoin:\n"
+            f"- Blok saat ini: #{d['current_height']:,}\n"
+            f"- Penyesuaian berikutnya: sisa {d['remaining_blocks']} blok "
+            f"(~{eta}), estimasi perubahan {d['difficulty_change_pct']:+.2f}%\n"
+            f"- Progress: {d['progress_pct']:.1f}%\n"
+            f"- Halving berikutnya: sisa {d['halving_blocks_left']:,} blok "
+            f"(~{d['halving_blocks_left']/144:.0f} hari)\n"
+            f"\n(sumber: Mempool.space, live)"
         )
 
     # BTC fee / mempool / network

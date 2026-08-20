@@ -30,7 +30,7 @@ Router (deteksi intent)
 - TVL protokol & per-chain (DefiLlama)
 - Fear & Greed Index (+tren)
 - Ringkasan pasar global (total mcap, dominasi BTC/ETH) + top gainer/loser
-- **On-chain live**: fee & mempool Bitcoin (Mempool.space), hashrate/transaksi jaringan BTC, supply stablecoin (DefiLlama), supply SOL (RPC)
+- **On-chain live**: fee & mempool Bitcoin (Mempool.space), hashrate/transaksi jaringan BTC, difficulty & countdown halving, gas fee Ethereum (EIP-1559), supply stablecoin (DefiLlama), volume DEX 24 jam, supply/epoch/inflasi Solana
 
 **RAG:**
 - Retrieval hybrid: BM25 (keyword) + dense embedding (FAISS), digabung via Reciprocal Rank Fusion

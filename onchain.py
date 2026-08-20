@@ -1,10 +1,11 @@
-"""Data on-chain live (keyless): jaringan Bitcoin, mempool/fee, stablecoin supply, Solana.
+"""Data on-chain live (keyless): jaringan Bitcoin, mempool/fee, stablecoin supply, Solana, Ethereum, DEX.
 
 Sumber:
-- Mempool.space  : fee rate BTC, mempool (jumlah tx pending), blok berikutnya
-- Blockchain.info: hashrate, transaksi per hari, total fee, market cap
-- DefiLlama      : supply stablecoin per aset & total
-- Solana RPC     : supply SOL
+- Mempool.space  : fee rate BTC, mempool, difficulty adjustment, halving
+- Blockchain.info: hashrate, transaksi per hari, market cap
+- DefiLlama      : supply stablecoin, DEX volume 24h
+- Solana RPC     : supply, epoch, inflasi
+- PublicNode RPC : gas fee Ethereum (EIP-1559)
 """
 
 import requests
@@ -14,7 +15,9 @@ import cache
 MEMPOOL = "https://mempool.space/api"
 BLOCKCHAIN_INFO = "https://api.blockchain.info"
 STABLECOINS = "https://stablecoins.llama.fi"
+DEFILLAMA = "https://api.llama.fi"
 SOLANA_RPC = "https://api.mainnet-beta.solana.com"
+ETH_RPC = "https://ethereum-rpc.publicnode.com"
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag onchain)"}
 
@@ -29,6 +32,13 @@ def _post(url, payload, timeout=10):
     r = requests.post(url, json=payload, headers=_HEADERS, timeout=timeout)
     r.raise_for_status()
     return r.json()
+
+
+def _wei2gwei(v):
+    try:
+        return round(int(v, 16) / 1e9, 2)
+    except (ValueError, TypeError):
+        return None
 
 
 def btc_fees():
@@ -73,13 +83,21 @@ def btc_network():
     }
 
 
-def _sum_dict(vals):
-    """Jumlahkan semua nilai numerik dari dict {key: amount}."""
-    if isinstance(vals, dict):
-        return sum(v for v in vals.values() if isinstance(v, (int, float)))
-    if isinstance(vals, list):
-        return sum(v for v in vals if isinstance(v, (int, float)))
-    return 0
+def btc_difficulty():
+    """Difficulty adjustment Bitcoin: progress, perubahan estimasi, sisa blok, halving."""
+    d = _get(f"{MEMPOOL}/v1/difficulty-adjustment")
+    tip = _get(f"{MEMPOOL}/blocks/tip/height")
+    # Halving berikutnya: BTC halving tiap 210.000 blok; berikutnya di blok 1.050.000
+    HALVING_BLOCK = 1_050_000
+    remain = HALVING_BLOCK - int(tip)
+    return {
+        "progress_pct": d.get("progressPercent"),
+        "difficulty_change_pct": d.get("difficultyChange"),
+        "remaining_blocks": d.get("remainingBlocks"),
+        "retarget_date": d.get("estimatedRetargetDate"),
+        "current_height": int(tip),
+        "halving_blocks_left": remain,
+    }
 
 
 def stablecoin_supply():
@@ -104,6 +122,26 @@ def stablecoin_supply():
     return {"total_usd": total, "assets": rows[:8]}
 
 
+def dex_volume():
+    """Volume DEX 24 jam + perubahan dari DefiLlama."""
+    d = _get(f"{DEFILLAMA}/overview/dexs?excludeTotalDataChart=true"
+             f"&excludeTotalDataChartBreakdown=true&dataType=dailyVolume")
+    protocols = sorted(
+        [p for p in (d.get("protocols") or []) if p.get("total24h")],
+        key=lambda p: p.get("total24h", 0), reverse=True,
+    )[:8]
+    return {
+        "total_24h": d.get("total24h"),
+        "change_1d": d.get("change_1d"),
+        "change_7d": d.get("change_7d"),
+        "top": [{
+            "name": p.get("name"),
+            "volume_24h": p.get("total24h"),
+            "change_1d": p.get("change_1d"),
+        } for p in protocols],
+    }
+
+
 def solana_supply():
     """Supply SOL dari RPC publik (lamports -> SOL)."""
     d = _post(SOLANA_RPC, {"jsonrpc": "2.0", "id": 1, "method": "getSupply"})
@@ -114,6 +152,47 @@ def solana_supply():
         "non_circulating": (val.get("nonCirculating") or 0) / L,
         "total": (val.get("total") or 0) / L,
     }
+
+
+def solana_epoch():
+    """Epoch Solana: nomor, sisa slot, dan tingkat inflasi tahunan."""
+    d = _post(SOLANA_RPC, {"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo"})
+    inf = _post(SOLANA_RPC, {"jsonrpc": "2.0", "id": 1, "method": "getInflationRate"})
+    e = (d.get("result") or {})
+    i = (inf.get("result") or {})
+    slots = e.get("slotsInEpoch") or 1
+    return {
+        "epoch": e.get("epoch"),
+        "slot_index": e.get("slotIndex"),
+        "slots_in_epoch": e.get("slotsInEpoch"),
+        "progress_pct": round(e.get("slotIndex", 0) / slots * 100, 1),
+        "inflation_annual_pct": round((i.get("total") or 0) * 100, 2),
+    }
+
+
+def eth_gas():
+    """Gas fee Ethereum (EIP-1559): gas price, base fee, priority tip."""
+    gp = _post(ETH_RPC, {"jsonrpc": "2.0", "id": 1, "method": "eth_gasPrice", "params": []})
+    fh = _post(ETH_RPC, {"jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                         "params": ["4", "latest", [50]]})
+    r_gp = (gp.get("result") or "")
+    r_fh = (fh.get("result") or {})
+    base = (r_fh.get("baseFeePerGas") or ["0"])[-1]
+    reward = (r_fh.get("reward") or [["0"]])[-1][0]
+    return {
+        "gas_price_gwei": _wei2gwei(r_gp),
+        "base_fee_gwei": _wei2gwei(base),
+        "priority_fee_gwei": _wei2gwei(reward),
+    }
+
+
+def _sum_dict(vals):
+    """Jumlahkan semua nilai numerik dari dict {key: amount}."""
+    if isinstance(vals, dict):
+        return sum(v for v in vals.values() if isinstance(v, (int, float)))
+    if isinstance(vals, list):
+        return sum(v for v in vals if isinstance(v, (int, float)))
+    return 0
 
 
 # ---- cached ----
@@ -129,9 +208,25 @@ def cached_btc_network():
     return cache.cached("onchain:btcnet", 300, btc_network)
 
 
+def cached_btc_difficulty():
+    return cache.cached("onchain:btcdiff", 300, btc_difficulty)
+
+
 def cached_stablecoin_supply():
     return cache.cached("onchain:stables", 600, stablecoin_supply)
 
 
 def cached_solana_supply():
     return cache.cached("onchain:solsup", 300, solana_supply)
+
+
+def cached_solana_epoch():
+    return cache.cached("onchain:solepoch", 300, solana_epoch)
+
+
+def cached_eth_gas():
+    return cache.cached("onchain:ethgas", 15, eth_gas)
+
+
+def cached_dex_volume():
+    return cache.cached("onchain:dexvol", 300, dex_volume)
