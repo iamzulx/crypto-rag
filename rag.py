@@ -1119,9 +1119,10 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
             qwords.add(correct)
 
     # Precompute: untuk tiap kata query, di chunk mana muncul + document frequency.
+    # (text harus di-lowercase agar match dengan qwords yang lowercase)
     word_chunks = {w: [] for w in qwords}
     for i, chunk in enumerate(chunks):
-        text_words = set(tokenize(chunk["text"]))
+        text_words = set(tokenize(chunk["text"].lower()))
         for w in qwords:
             if w in text_words:
                 word_chunks[w].append(i)
@@ -1133,8 +1134,8 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
     #    yang tidak muncul di top-N semantik tetap bisa diloloskan.
     kw_matches = []  # (score_boost, semantic_score, chunk, i)
     for i, chunk in enumerate(chunks):
-        title_words = set(tokenize(chunk["title"]))
-        text_words = set(tokenize(chunk["text"]))
+        title_words = set(tokenize(chunk["title"].lower()))
+        text_words = set(tokenize(chunk["text"].lower()))
         title_hits = len(qwords & title_words)
         text_hits = len(qwords & text_words)
         if not title_hits and not text_hits:
@@ -1160,8 +1161,8 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
         if i in covered:
             continue
         chunk = chunks[i]
-        title_words = set(tokenize(chunk["title"]))
-        text_words = set(tokenize(chunk["text"]))
+        title_words = set(tokenize(chunk["title"].lower()))
+        text_words = set(tokenize(chunk["text"].lower()))
         boost = 0.5 * len(qwords & title_words) + 0.05 * len(qwords & text_words)
         if i in rare_chunks:
             boost += 1.0

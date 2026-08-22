@@ -22,7 +22,7 @@ MEV (Maximal Extractable Value) adalah keuntungan yang bisa diambil validator/bo
 Honeypot adalah token jahat yang dirancang agar bisa dibeli tapi tidak bisa dijual — smart contract-nya memblokir penjualan bagi pembeli biasa. Korban tergiur harga naik lalu terjebak tak bisa keluar. Tanda bahaya: token baru tanpa likuiditas jelas, kode tidak diverifikasi. Gunakan tool pengecek kontrak sebelum membeli token asing.
 
 ## Apa itu self-custody dan cold storage
-Self-custody berarti pengguna memegang sendiri private key-nya, bukan menitipkan ke pihak ketiga. Cold storage adalah menyimpan kunci sepenuhnya offline (hardware wallet seperti Ledger/Trezor, atau paper wallet) sehingga kebal dari peretasan online. Untuk dana besar jangka panjang, cold storage adalah praktik teraman. Prinsip: "not your keys, not your coins".
+Self-custody berarti pengguna memegang sendiri private key-nya, bukan menitipkan ke pihak ketiga. Cold storage adalah menyimpan kunci sepenuhnya offline (hardware wallet seperti Ledger/Trezor, atau paper wallet) sehingga kebal dari peretasan online. Untuk dana besar jangka panjang, cold storage adalah praktik teraman. Prinsip: "not your keys, not your coins". Topik terkait: cara menyimpan crypto dengan aman, tempat simpan crypto, keamanan penyimpanan aset digital.
 
 ## Bagaimana cara mengenali proyek scam
 Tanda-tanda proyek scam: janji imbal hasil pasti/tidak masuk akal, tim anonim tanpa rekam jejak, tidak ada audit, whitepaper kabur atau menjiplak, tekanan FOMO ("beli sekarang atau menyesal"), likuiditas tidak terkunci, distribusi token terkonsentrasi di sedikit dompet, dan komunitas penuh bot. Selalu DYOR dan skeptis terhadap yang terlalu bagus untuk jadi kenyataan.
