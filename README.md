@@ -43,6 +43,7 @@ Router (deteksi intent)
 - Watch mode multi-koin dengan **alert harga bersyarat** (`BTC>65000`, `ETH<1800`)
 - **Portfolio tracker** — tambah holding, hitung nilai live, P/L, alokasi
 - **Streaming output LLM** token-by-token (`--stream`)
+- **Tool-calling agent** — query kompleks/multi-langkah otomatis dirutekan ke LLM yang memilih tool sendiri (mis. "bandingkan funding BTC dan ETH", "koin defi mana funding tertinggi")
 
 **LLM synthesis (opsional):**
 - Merangkai konteks (pengetahuan + data live) jadi jawaban natural, grounded, dengan sitasi & disclaimer
@@ -135,6 +136,11 @@ venv/bin/python rag.py "tren market cap Solana"
 #   --live     tampilkan harga WS Binance di jawaban realtime
 #   --watch    streaming harga live di terminal (dukung alert: BTC>65000)
 #   --stream   tampilkan jawaban LLM token-by-token
+#   --agent    paksa pakai tool-calling agent (query kompleks multi-langkah)
+#   --k N      jumlah dokumen yang di-retrieve (default 5)
+
+# Evaluasi kualitas retrieval (golden set 87 query)
+venv/bin/python eval_rag.py
 ```
 
 ## Referensi Command Lengkap
@@ -213,6 +219,8 @@ venv/bin/python rag.py "tren market cap Solana"
 | `history.py` | Candle OHLC historis + analisis tren (SMA) |
 | `market.py` | Funding rate, OI, TVL, Fear & Greed, overview, movers |
 | `onchain.py` | On-chain live: fee/mempool BTC, hashrate, stablecoin & SOL supply |
+| `agent.py` | Tool-calling agent (LLM pilih tool untuk query multi-langkah) |
+| `eval_rag.py` | Evaluasi kualitas retrieval (golden set, hit@k, MRR) |
 | `alerts.py` | Parse alert + check kondisi harga |
 | `portfolio.py` | Tracker holding + valuasi live |
 | `symbols.py` | Normalisasi simbol lintas platform |

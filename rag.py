@@ -1093,6 +1093,37 @@ def ambiguous_intent(q):
     return re.search(r"^(berapa|gimana|bagaimana|mana|kapan|apa|kenapa)\b.*$", q, re.IGNORECASE) is not None
 
 
+def multi_tool_intent(index, q):
+    """Deteksi query yang butuh beberapa jenis data sekaligus (agent territory).
+
+    Contoh: "bandingkan funding BTC dan ETH", "TVL Aave vs Uniswap",
+    "ringkasan pasar dan top gainer".
+    """
+    intents = 0
+    if re.search(r"funding|open interest", q, re.IGNORECASE):
+        intents += 1
+    if re.search(r"\btvl\b|total value locked", q, re.IGNORECASE):
+        intents += 1
+    if re.search(r"harga|price|realtime", q, re.IGNORECASE):
+        intents += 1
+    if re.search(r"overview|ringkasan|dominasi", q, re.IGNORECASE):
+        intents += 1
+    if re.search(r"gainer|loser|movers", q, re.IGNORECASE):
+        intents += 1
+    if re.search(r"supply|mempool|hashrate|gas|halving", q, re.IGNORECASE):
+        intents += 1
+    # dua koin berbeda disebut + kata banding/vs -> multi
+    coins = pick_coins(index, q) if index is not None else []
+    syms = {(d["meta"].get("symbol") or "").upper() for d in coins}
+    if len(syms) >= 2 and re.search(r"banding|compare|vs|versus|dan|\band\b", q, re.IGNORECASE):
+        intents += 1
+    # kategori koin (defi/meme/ai) + data spesifik (funding/tvl/harga) -> multi
+    words = set(TOKEN_RE.findall(q.lower()))
+    if words & TOPIC_WORDS and re.search(r"funding|tvl|harga|price|open interest", q, re.IGNORECASE):
+        intents += 1
+    return intents >= 2
+
+
 def knowledge_search(embedder, question, k=3, min_score=0.25):
     chunks, kidx = load_knowledge(embedder)
     if not chunks:
@@ -1243,6 +1274,16 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
         if ans is not None:
             return ans
 
+    # 0c. Query multi-tool (gabungan beberapa jenis data) -> agent
+    if multi_tool_intent(index, question) and llm.available() and not args.rule:
+        try:
+            import agent
+            text, dt, n = agent.run(question)
+            if text:
+                return text
+        except Exception as e:
+            print(f"agent gagal ({e}), pakai router biasa.", file=sys.stderr)
+
     # 1. Sumber live non-harga (dicek lebih dulu karena kata kunci spesifik)
     if portfolio_intent(question):
         return portfolio_answer(index, question)
@@ -1287,6 +1328,16 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
     elif ranking_intent(question):
         hits = rank_docs(index, question, args.k)
     else:
+        # Ambigu/kompleks -> coba tool-calling agent (bila LLM tersedia & tak --rule)
+        agent_want = not args.rule and (args.agent or True) and llm.available()
+        if agent_want and (args.agent or not ambiguous_intent(question)):
+            try:
+                import agent
+                text, dt, n = agent.run(question)
+                if text:
+                    return text
+            except Exception as e:
+                print(f"agent gagal ({e}), fallback.", file=sys.stderr)
         # Ambigu: pertanyaan umum tanpa koin/topik jelas -> minta klarifikasi
         # alih-alih menebak dan menampilkan koin acak.
         if ambiguous_intent(question):
@@ -1457,6 +1508,7 @@ def main():
     ap.add_argument("--live", action="store_true", help="tampilkan harga live WS Binance di jawaban realtime")
     ap.add_argument("--chat", action="store_true", help="mode percakapan interaktif dengan memori konteks")
     ap.add_argument("--stream", action="store_true", help="tampilkan jawaban LLM token-by-token (streaming)")
+    ap.add_argument("--agent", action="store_true", help="paksa pakai tool-calling agent untuk query kompleks")
     args = ap.parse_args()
 
     tokens = args.question

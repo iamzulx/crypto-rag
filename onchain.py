@@ -11,6 +11,7 @@ Sumber:
 import requests
 
 import cache
+from common import http_get
 
 MEMPOOL = "https://mempool.space/api"
 BLOCKCHAIN_INFO = "https://api.blockchain.info"
@@ -23,9 +24,7 @@ _HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag onchain)"}
 
 
 def _get(url, timeout=10):
-    r = requests.get(url, headers=_HEADERS, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    return http_get(url, timeout=timeout, retries=2, fast=True)
 
 
 def _post(url, payload, timeout=10):
