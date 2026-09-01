@@ -1,9 +1,10 @@
-"""Data on-chain live (keyless): jaringan Bitcoin, mempool/fee, stablecoin supply, Solana, Ethereum, DEX.
+"""Data on-chain live (keyless): jaringan Bitcoin, mempool/fee, stablecoin supply, Solana, Ethereum, DEX, yields, funding rates, protocol fees.
 
 Sumber:
 - Mempool.space  : fee rate BTC, mempool, difficulty adjustment, halving
 - Blockchain.info: hashrate, transaksi per hari, market cap
-- DefiLlama      : supply stablecoin, DEX volume 24h
+- DefiLlama      : supply stablecoin, DEX volume 24h, yields (APY pools), protocol fees
+- Binance Futures: funding rate semua simbol (top/bottom), OI
 - Solana RPC     : supply, epoch, inflasi
 - PublicNode RPC : gas fee Ethereum (EIP-1559)
 """
@@ -229,3 +230,102 @@ def cached_eth_gas():
 
 def cached_dex_volume():
     return cache.cached("onchain:dexvol", 300, dex_volume)
+
+
+# ---------- FUNDING RATE MULTI-SYMBOL (Binance Futures) ----------
+
+BINANCE_FAPI = "https://fapi.binance.com/fapi/v1"
+
+
+def funding_all():
+    """Funding rate semua simbol Binance Futures + open interest (top/bottom)."""
+    d = _get(f"{BINANCE_FAPI}/premiumIndex")
+    rows = []
+    for x in d:
+        if not x.get("symbol", "").endswith("USDT"):
+            continue
+        try:
+            rate = float(x.get("lastFundingRate", 0)) * 100
+        except (ValueError, TypeError):
+            continue
+        rows.append({
+            "symbol": x["symbol"][:-4],
+            "funding_pct": rate,
+            "mark_price": float(x.get("markPrice", 0)),
+        })
+    rows.sort(key=lambda r: r["funding_pct"], reverse=True)
+    return rows
+
+
+def cached_funding_all():
+    return cache.cached("onchain:fundingall", 60, funding_all)
+
+
+def funding_top(n=5):
+    """Simbol dengan funding rate tertinggi (long pay short, sentimen bullish ekstrem)."""
+    rows = cached_funding_all()
+    return [r for r in rows if r["funding_pct"] > 0][:n]
+
+
+def funding_bottom(n=5):
+    """Simbol dengan funding rate terendah/negatif (short pay long, sentimen bearish)."""
+    rows = cached_funding_all()
+    return [r for r in rows if r["funding_pct"] < 0][::-1][:n]
+
+
+# ---------- YIELD POOLS (DefiLlama) ----------
+
+YIELDS = "https://yields.llama.fi"
+
+
+def yield_pools(stable_only=False, top=8):
+    """APY pool DeFi teratas dari DefiLlama (opsional: hanya stablecoin)."""
+    d = _get(f"{YIELDS}/pools")
+    pools = d.get("data") or []
+    rows = []
+    for p in pools:
+        tvl = p.get("tvlUsd") or 0
+        apy = p.get("apy") or 0
+        if tvl < 10_000_000:  # filter pool kecil
+            continue
+        if stable_only and not p.get("stablecoin"):
+            continue
+        rows.append({
+            "project": p.get("project"),
+            "chain": p.get("chain"),
+            "symbol": p.get("symbol"),
+            "apy": round(apy, 2),
+            "tvl_usd": tvl,
+        })
+    rows.sort(key=lambda r: r["tvl_usd"], reverse=True)
+    return {"total_pools": len(rows), "pools": rows[:top]}
+
+
+def cached_yield_pools(stable_only=False, top=8):
+    key = f"onchain:yields:{int(stable_only)}:{top}"
+    return cache.cached(key, 600, lambda: yield_pools(stable_only, top))
+
+
+# ---------- PROTOCOL FEES (DefiLlama) ----------
+
+def protocol_fees(top=8):
+    """Pendapatan/fee protokol 24 jam dari DefiLlama."""
+    d = _get(f"{DEFILLAMA}/overview/fees?excludeTotalDataChart=true"
+             f"&excludeTotalDataChartBreakdown=true")
+    protocols = sorted(
+        [p for p in (d.get("protocols") or []) if p.get("total24h")],
+        key=lambda p: p.get("total24h", 0), reverse=True,
+    )[:top]
+    return {
+        "total_24h": d.get("total24h"),
+        "change_1d": d.get("change_1d"),
+        "top": [{
+            "name": p.get("name"),
+            "fees_24h": p.get("total24h"),
+            "change_1d": p.get("change_1d"),
+        } for p in protocols],
+    }
+
+
+def cached_protocol_fees(top=8):
+    return cache.cached("onchain:protfees", 300, lambda: protocol_fees(top))

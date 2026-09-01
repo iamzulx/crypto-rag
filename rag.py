@@ -131,7 +131,10 @@ def onchain_intent(q):
         r"hashrate|hash rate|transaksi per hari|tx per hari|jaringan bitcoin|bitcoin network|"
         r"onchain|on-chain|stablecoin supply|supply stablecoin|jumlah stablecoin|"
         r"supply sol|solana supply|epoch sol|solana epoch|inflasi sol|"
-        r"halving|difficulty|kesulitan (tambang|mining)|dex volume|volume dex|volume defi",
+        r"halving|difficulty|kesulitan (tambang|mining)|dex volume|volume dex|volume defi|"
+        r"yield pool|apy pool|yield farming rate|apy terbaik|yield terbaik|"
+        r"funding tertinggi|funding terendah|funding rate tertinggi|funding rate terendah|"
+        r"protocol fees|pendapatan protokol|fee protokol|revenue protokol",
         q, re.IGNORECASE,
     ) is not None
 
@@ -504,6 +507,57 @@ def onchain_answer(q):
         for p in d["top"]:
             c = f" ({p['change_1d']:+.1f}%)" if p.get("change_1d") is not None else ""
             lines.append(f"- {p['name']}: {fmt_usd(p['volume_24h'])}{c}")
+        lines.append("\n(sumber: DefiLlama, live)")
+        return "\n".join(lines)
+
+    if re.search(r"yield pool|apy pool|yield farming rate|apy terbaik|yield terbaik", ql):
+        stable = bool(re.search(r"stablecoin|stable|usdt|usdc|dai", ql))
+        try:
+            y = onchain.cached_yield_pools(stable_only=stable)
+        except Exception as ex:
+            return f"Data yield pool tidak tersedia ({ex})."
+        label = "stablecoin" if stable else "semua aset"
+        lines = [f"Yield pools teratas ({label}, TVL >$10M):"]
+        for p in y["pools"]:
+            lines.append(
+                f"- {p['project']} ({p['symbol']} di {p['chain']}): APY {p['apy']:.2f}%, "
+                f"TVL {fmt_usd(p['tvl_usd'])}"
+            )
+        lines.append("\n(sumber: DefiLlama Yields, live — APY berubah cepat, DYOR)")
+        return "\n".join(lines)
+
+    if re.search(r"funding tertinggi|funding terendah|funding rate tertinggi|funding rate terendah", ql):
+        try:
+            if re.search(r"terendah|negatif|short pay", ql):
+                rows = onchain.funding_bottom(5)
+                label = "terendah/negatif (short pay long — sentimen bearish ekstrem)"
+            else:
+                rows = onchain.funding_top(5)
+                label = "tertinggi (long pay short — sentimen bullish ekstrem)"
+        except Exception as ex:
+            return f"Data funding rate tidak tersedia ({ex})."
+        lines = [f"Funding rate Binance Futures {label}:"]
+        for r in rows:
+            lines.append(
+                f"- {r['symbol']}: {r['funding_pct']:+.4f}% per 8 jam "
+                f"(mark {realtime.fmt_price(r['mark_price'])})"
+            )
+        lines.append("\n(sumber: Binance Futures, live — funding ekstrem sering mendahului koreksi)")
+        return "\n".join(lines)
+
+    if re.search(r"protocol fees|pendapatan protokol|fee protokol|revenue protokol", ql):
+        try:
+            f = onchain.cached_protocol_fees()
+        except Exception as ex:
+            return f"Data fee protokol tidak tersedia ({ex})."
+        chg1 = f"{f['change_1d']:+.1f}%" if f.get("change_1d") is not None else "n/a"
+        lines = [
+            f"Total fee protokol 24 jam: {fmt_usd(f['total_24h'])} ({fmt_big(f['total_24h'])}), 1d {chg1}.",
+            "Terbesar:",
+        ]
+        for p in f["top"]:
+            c = f" ({p['change_1d']:+.1f}%)" if p.get("change_1d") is not None else ""
+            lines.append(f"- {p['name']}: {fmt_usd(p['fees_24h'])}{c}")
         lines.append("\n(sumber: DefiLlama, live)")
         return "\n".join(lines)
 
@@ -1295,6 +1349,9 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
         return sentiment_answer(question)
     if tvl_intent(question):
         return tvl_answer(index, question)
+    # On-chain "funding tertinggi/terendah" (daftar, bukan koin spesifik) sebelum deriv
+    if re.search(r"funding (rate )?(tertinggi|terendah)", question, re.IGNORECASE):
+        return onchain_answer(question)
     if deriv_intent(question):
         return deriv_answer(index, question)
     if orderbook_intent(question):
