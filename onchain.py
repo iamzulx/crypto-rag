@@ -15,6 +15,7 @@ import cache
 from common import http_get
 
 MEMPOOL = "https://mempool.space/api"
+BLOCKSTREAM = "https://blockstream.info/api"  # fallback Mempool (Esplora mirror)
 BLOCKCHAIN_INFO = "https://api.blockchain.info"
 STABLECOINS = "https://stablecoins.llama.fi"
 DEFILLAMA = "https://api.llama.fi"
@@ -42,20 +43,41 @@ def _wei2gwei(v):
 
 
 def btc_fees():
-    """Fee rate BTC real-time (sat/vB): fastest, half-hour, hour, economy."""
-    d = _get(f"{MEMPOOL}/v1/fees/recommended")
-    return {
-        "fastest": d.get("fastestFee"),
-        "half_hour": d.get("halfHourFee"),
-        "hour": d.get("hourFee"),
-        "economy": d.get("economyFee"),
-        "minimum": d.get("minimumFee"),
-    }
+    """Fee rate BTC real-time (sat/vB): fastest, half-hour, hour, economy.
+
+    Fallback: Mempool.space -> Blockstream.info (fee-estimates Esplora).
+    """
+    try:
+        d = _get(f"{MEMPOOL}/v1/fees/recommended")
+        return {
+            "fastest": d.get("fastestFee"),
+            "half_hour": d.get("halfHourFee"),
+            "hour": d.get("hourFee"),
+            "economy": d.get("economyFee"),
+            "minimum": d.get("minimumFee"),
+        }
+    except Exception:
+        # Fallback: Blockstream fee-estimates {conf_target: sat/vB}
+        d = _get(f"{BLOCKSTREAM}/fee-estimates")
+        # conf 1=fastest, 5~half hour, 25~hour, 100~economy
+        return {
+            "fastest": round(d.get("1", 0) or 0),
+            "half_hour": round(d.get("5", 0) or 0),
+            "hour": round(d.get("25", 0) or 0),
+            "economy": round(d.get("100", 0) or 0),
+            "minimum": round(d.get("100", 0) or 0),
+        }
 
 
 def btc_mempool():
-    """Status mempool: jumlah transaksi pending, ukuran, total fee."""
-    d = _get(f"{MEMPOOL}/mempool")
+    """Status mempool: jumlah transaksi pending, ukuran, total fee.
+
+    Fallback: Mempool.space -> Blockstream.info.
+    """
+    try:
+        d = _get(f"{MEMPOOL}/mempool")
+    except Exception:
+        d = _get(f"{BLOCKSTREAM}/mempool")
     return {
         "tx_count": d.get("count"),
         "vsize": d.get("vsize"),
@@ -84,20 +106,40 @@ def btc_network():
 
 
 def btc_difficulty():
-    """Difficulty adjustment Bitcoin: progress, perubahan estimasi, sisa blok, halving."""
-    d = _get(f"{MEMPOOL}/v1/difficulty-adjustment")
-    tip = _get(f"{MEMPOOL}/blocks/tip/height")
-    # Halving berikutnya: BTC halving tiap 210.000 blok; berikutnya di blok 1.050.000
+    """Difficulty adjustment Bitcoin: progress, perubahan estimasi, sisa blok, halving.
+
+    Fallback: Mempool.space -> Blockstream.info (hitung manual dari blok height).
+    """
     HALVING_BLOCK = 1_050_000
-    remain = HALVING_BLOCK - int(tip)
-    return {
-        "progress_pct": d.get("progressPercent"),
-        "difficulty_change_pct": d.get("difficultyChange"),
-        "remaining_blocks": d.get("remainingBlocks"),
-        "retarget_date": d.get("estimatedRetargetDate"),
-        "current_height": int(tip),
-        "halving_blocks_left": remain,
-    }
+    ADJUSTMENT_INTERVAL = 2016
+    # ambil blok height (fallback juga)
+    try:
+        tip = _get(f"{MEMPOOL}/blocks/tip/height")
+    except Exception:
+        tip = _get(f"{BLOCKSTREAM}/blocks/tip/height")
+    tip = int(tip)
+    remain_adjust = ADJUSTMENT_INTERVAL - (tip % ADJUSTMENT_INTERVAL)
+    try:
+        d = _get(f"{MEMPOOL}/v1/difficulty-adjustment")
+        return {
+            "progress_pct": d.get("progressPercent"),
+            "difficulty_change_pct": d.get("difficultyChange"),
+            "remaining_blocks": d.get("remainingBlocks"),
+            "retarget_date": d.get("estimatedRetargetDate"),
+            "current_height": tip,
+            "halving_blocks_left": HALVING_BLOCK - tip,
+        }
+    except Exception:
+        # Hitung manual: progress = posisi dalam periode 2016 blok
+        progress = round((tip % ADJUSTMENT_INTERVAL) / ADJUSTMENT_INTERVAL * 100, 1)
+        return {
+            "progress_pct": progress,
+            "difficulty_change_pct": None,
+            "remaining_blocks": remain_adjust,
+            "retarget_date": None,
+            "current_height": tip,
+            "halving_blocks_left": HALVING_BLOCK - tip,
+        }
 
 
 def stablecoin_supply():
