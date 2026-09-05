@@ -4,7 +4,7 @@ config.json
 *.key
 
 # Data & artefak yang di-generate (bisa dibuat ulang)
-data/
+data/*
 !data/.gitkeep
 
 # Virtualenv
