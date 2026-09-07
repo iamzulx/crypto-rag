@@ -195,8 +195,12 @@ def fetch_all(base, exchanges=None, coin_id=None):
 
 
 def cached_fetch_all(base, exchanges=None, coin_id=None):
-    """fetch_all dengan cache TTL 3 detik (harga realtime tapi hemat request)."""
-    key = f"fetchall:{base}:{','.join(exchanges) if exchanges else 'all'}"
+    """fetch_all dengan cache TTL 3 detik (harga realtime tapi hemat request).
+
+    Key memasukkan coin_id agar dua koin dengan simbol sama tidak saling
+    menimpa fallback CoinGecko.
+    """
+    key = f"fetchall:{base}:{coin_id or ''}:{','.join(exchanges) if exchanges else 'all'}"
     return cache.cached(key, 3, lambda: fetch_all(base, exchanges, coin_id))
 
 

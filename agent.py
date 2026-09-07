@@ -316,6 +316,57 @@ def _exec(name, args):
         return None, f"{type(e).__name__}: {str(e)[:120]}"
 
 
+# Pool global untuk eksekusi tool paralel (reuse, tidak dibuat per query)
+_TOOL_POOL = None
+_TOOL_POOL_LOCK = __import__("threading").Lock()
+_POOL_SIZE = 6
+
+
+def _get_tool_pool():
+    global _TOOL_POOL
+    with _TOOL_POOL_LOCK:
+        if _TOOL_POOL is None:
+            _TOOL_POOL = __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor(
+                max_workers=_POOL_SIZE, thread_name_prefix="tool")
+        return _TOOL_POOL
+
+
+def _exec_tools_parallel(tool_calls):
+    """Eksekusi daftar tool_calls secara paralel.
+
+    Return list dict hasil dengan urutan sama seperti input, termasuk
+    pesan 'tool' siap ditempel ke messages.
+    """
+    prepared = []
+    for tc in tool_calls:
+        name = tc["function"]["name"]
+        try:
+            args = json.loads(tc["function"].get("arguments") or "{}")
+        except Exception:
+            args = {}
+        prepared.append((tc, name, args))
+
+    pool = _get_tool_pool()
+    futures = {pool.submit(_exec, name, args): (tc, name, args) for tc, name, args in prepared}
+    results = []
+    for fut, (tc, name, args) in futures.items():
+        data, err = fut.result()
+        content = json.dumps(data, default=str, ensure_ascii=False) if data is not None else (err or "no data")
+        results.append({
+            "name": name,
+            "args": args,
+            "data": data,
+            "error": err,
+            "tool_message": {
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "name": name,
+                "content": content[:800],
+            },
+        })
+    return results
+
+
 def _format_tool_results(results):
     """Render hasil tool call ringkas untuk pesan ke LLM."""
     lines = []
@@ -365,16 +416,11 @@ def run(question, max_rounds=3, max_total_calls=12, model=None):
                 return msg.get("content", "").strip(), time.time() - t0, len(tool_results_all)
             # minta LLM menyusun jawaban dari hasil tool yang sudah ada
             messages.append(msg)
-            for tc in tool_calls[:max(0, max_total_calls - len(tool_results_all))]:
-                name = tc["function"]["name"]
-                try:
-                    args = json.loads(tc["function"].get("arguments") or "{}")
-                except Exception:
-                    args = {}
-                data, err = _exec(name, args)
-                content = json.dumps(data, default=str, ensure_ascii=False) if data is not None else (err or "no data")
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "name": name, "content": content[:800]})
-                tool_results_all.append({"name": name, "args": args, "data": data, "error": err})
+            remaining = tool_calls[:max(0, max_total_calls - len(tool_results_all))]
+            par = _exec_tools_parallel(remaining)
+            for res in par:
+                messages.append(res["tool_message"])
+                tool_results_all.append(res)
             # final answer request tanpa tools
             messages.append({"role": "user", "content": "Sekarang susun jawaban akhir yang ringkas untuk pertanyaan user dari hasil tool di atas."})
             r2 = requests.post(
@@ -385,24 +431,12 @@ def run(question, max_rounds=3, max_total_calls=12, model=None):
             )
             r2.raise_for_status()
             return r2.json()["choices"][0]["message"]["content"].strip(), time.time() - t0, len(tool_results_all)
-        # Eksekusi tool dan lanjut ke round berikutnya
+        # Eksekusi tool PARALEL lalu lanjut ke round berikutnya
         messages.append(msg)
-        for tc in tool_calls:
-            if len(tool_results_all) >= max_total_calls:
-                break
-            name = tc["function"]["name"]
-            try:
-                args = json.loads(tc["function"].get("arguments") or "{}")
-            except Exception:
-                args = {}
-            data, err = _exec(name, args)
-            content = json.dumps(data, default=str, ensure_ascii=False) if data is not None else (err or "no data")
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "name": name,
-                "content": content[:800],
-            })
-            tool_results_all.append({"name": name, "args": args, "data": data, "error": err})
+        remaining = tool_calls[:max(0, max_total_calls - len(tool_results_all))]
+        par = _exec_tools_parallel(remaining)
+        for res in par:
+            messages.append(res["tool_message"])
+            tool_results_all.append(res)
     # Fallback: format hasil tool yang sudah dikumpulkan
     return "Data yang dikumpulkan:\n" + _format_tool_results(tool_results_all), time.time() - t0, len(tool_results_all)

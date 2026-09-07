@@ -11,8 +11,6 @@ from pathlib import Path
 import faiss
 from fastembed import TextEmbedding
 
-import fetch_data
-import index as index_mod
 import realtime
 import market
 import symbols
@@ -257,7 +255,10 @@ def realtime_answer(index, q, stream_obj=None):
     results = realtime.cached_fetch_all(sym, exchanges, coin_id)
     cmp = realtime.compare(results)
     if not cmp:
-        errs = "; ".join(f"{n}: {e}" for n, e in (cmp or {}).get("errors", {}).items()) if cmp else ""
+        errs = ""
+        if isinstance(results, dict):
+            errs = "; ".join(f"{n}: {d['error'][:60]}" for n, d in results.items()
+                             if isinstance(d, dict) and d.get("error"))
         return f"Gagal mengambil harga realtime untuk {sym}. {errs}".strip()
 
     lines = [f"Harga realtime {name} ({sym}) — {cmp['count']} bursa:"]
@@ -1040,17 +1041,34 @@ def build_context(hits, global_mc=None):
     return "\n".join(parts)
 
 
-def load_index(args):
+_EMBEDDER = None
+
+
+def get_embedder(model_name=None):
+    """Lazy embedder: dibuat sekali saat pertama kali dibutuhkan."""
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        import warnings
+        warnings.filterwarnings("ignore", message=".*mean pooling.*")
+        model = model_name or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+        _EMBEDDER = TextEmbedding(model_name=model, cache_dir=str(Path("data/models").resolve()), threads=4)
+        list(_EMBEDDER.embed(["warmup"]))  # warm agar query pertama tidak bayar warm-up
+    return _EMBEDDER
+
+
+def load_index(args, with_embedder=True):
+    """Load index koin.
+
+    with_embedder=False untuk jalur non-RAG (watch/realtime/live) — tidak
+    memuat model embedding (hemat ~10s startup + 700MB memori).
+    """
     idx_path = Path(args.index)
     if not idx_path.exists():
-        print("index belum ada, mengambil data dulu...", file=sys.stderr)
-        if not Path(args.data).exists() or not Path(args.history).exists():
-            fetch_data.main()
-        index_mod.main()
-        print("index dibuat", file=sys.stderr)
+        print("index belum ada. Jalankan dulu: python fetch_data.py && python index.py", file=sys.stderr)
+        return None, None, None, None
     payload = json.loads(idx_path.read_text())
     matrix = faiss.read_index(str(args.faiss_out))
-    embedder = TextEmbedding(model_name=payload["model"], cache_dir=str(Path("data/models").resolve()), threads=4)
+    embedder = get_embedder(payload["model"]) if with_embedder else None
     bm25 = BM25(payload["docs"])
     # Korpus pengetahuan dibangun/di-refresh lazy oleh load_knowledge()
     return payload, matrix, embedder, bm25
@@ -1068,6 +1086,30 @@ def global_total():
 
 
 _KNOWLEDGE = None
+_KW_LEXICON = None  # (kw_index, chunk_title_words) — precomputed saat load_knowledge
+
+
+def load_knowledge_lexicon(chunks):
+    """Return (kw_index, chunk_title_words) — inverted index korpus.
+
+    kw_index: word -> set(chunk_idx)   (dari seluruh teks chunk, lowercase)
+    chunk_title_words: chunk_idx -> set(words di judul)
+    Dibangun sekali (per korpus) lalu di-cache; knowledge_search jadi O(query).
+    """
+    global _KW_LEXICON
+    if _KW_LEXICON is not None:
+        return _KW_LEXICON
+    if not chunks:
+        return None, None
+    kw_index = defaultdict(set)
+    chunk_title_words = {}
+    for i, chunk in enumerate(chunks):
+        title_words = set(tokenize(chunk["title"].lower()))
+        chunk_title_words[i] = title_words
+        for w in set(tokenize(chunk["text"].lower())) | title_words:
+            kw_index[w].add(i)
+    _KW_LEXICON = (dict(kw_index), chunk_title_words)
+    return _KW_LEXICON
 
 
 def load_knowledge(embedder):
@@ -1103,7 +1145,10 @@ def load_knowledge(embedder):
         return _KNOWLEDGE
     payload = json.loads(kpath.read_text())
     kidx = faiss.read_index(str(fpath))
-    _KNOWLEDGE = (payload["chunks"], kidx)
+    chunks = payload["chunks"]
+    _KNOWLEDGE = (chunks, kidx)
+    # Precompute lexicon di luar lock agar knowledge_search langsung O(query)
+    load_knowledge_lexicon(chunks)
     return _KNOWLEDGE
 
 
@@ -1203,31 +1248,31 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
             qwords.discard(miss)
             qwords.add(correct)
 
-    # Precompute: untuk tiap kata query, di chunk mana muncul + document frequency.
-    # (text harus di-lowercase agar match dengan qwords yang lowercase)
-    word_chunks = {w: [] for w in qwords}
-    for i, chunk in enumerate(chunks):
-        text_words = set(tokenize(chunk["text"].lower()))
-        for w in qwords:
-            if w in text_words:
-                word_chunks[w].append(i)
+    # ====== Inverted index (precomputed sekali di load_knowledge) ======
+    # _KW_INDEX: word -> set(chunk_idx); _CHUNK_TITLE_WORDS: idx -> set(words)
+    # Sebelumnya: tokenize semua chunk per query (O(korpus) CPU) — sekarang O(query).
+    kw_index, chunk_title_words = load_knowledge_lexicon(chunks)
+    if kw_index is None:
+        kw_index, chunk_title_words = {}, {}
+    word_chunks = {w: sorted(kw_index.get(w, set())) for w in qwords}
     # Istilah langka (<=2 chunk) = kandidat jawaban yang sangat spesifik
     rare = {w for w, idxs in word_chunks.items() if len(idxs) <= 2}
     rare_chunks = {idx for w in rare for idx in word_chunks[w]}
 
-    # 1) Scan keyword atas SELURUH korpus — istilah langka (contango, paymaster)
-    #    yang tidak muncul di top-N semantik tetap bisa diloloskan.
-    kw_matches = []  # (score_boost, semantic_score, chunk, i)
-    for i, chunk in enumerate(chunks):
-        title_words = set(tokenize(chunk["title"].lower()))
-        text_words = set(tokenize(chunk["text"].lower()))
+    # 1) Keyword scan via inverted index — hanya chunk yang memuat salah satu qword
+    #    yang diproses (bukan seluruh korpus).
+    text_hits_by = {}
+    for w in qwords:
+        for i in word_chunks.get(w, []):
+            text_hits_by[i] = text_hits_by.get(i, 0) + 1
+    kw_matches = []  # (boost, semantic_score, chunk, i)
+    for i, hits_count in text_hits_by.items():
+        chunk = chunks[i]
+        title_words = chunk_title_words.get(i, set())
         title_hits = len(qwords & title_words)
-        text_hits = len(qwords & text_words)
-        if not title_hits and not text_hits:
-            continue
-        boost = 0.5 * title_hits + 0.05 * text_hits
+        boost = 0.5 * title_hits + 0.05 * hits_count
         if i in rare_chunks:
-            boost += 1.0  # istilah spesifik unik di chunk ini
+            boost += 1.0
         kw_matches.append((boost, 0.0, chunk, i))
 
     # 2) Semantic candidates (FAISS)
@@ -1246,9 +1291,8 @@ def knowledge_search(embedder, question, k=3, min_score=0.25):
         if i in covered:
             continue
         chunk = chunks[i]
-        title_words = set(tokenize(chunk["title"].lower()))
-        text_words = set(tokenize(chunk["text"].lower()))
-        boost = 0.5 * len(qwords & title_words) + 0.05 * len(qwords & text_words)
+        title_words = chunk_title_words.get(i, set())
+        boost = 0.5 * len(qwords & title_words) + 0.05 * text_hits_by.get(i, 0)
         if i in rare_chunks:
             boost += 1.0
         combined.append((s + boost, s, chunk))
@@ -1286,16 +1330,26 @@ def knowledge_answer(embedder, index, question, matrix=None, bm25=None, use_llm=
     if use_llm is None:
         use_llm = llm.available()
     if use_llm:
-        try:
-            if stream_out:
-                # cetak langsung token-by-token, kembalikan None (sudah tercetak)
+        if stream_out:
+            # cetak token-by-token; guard: fallback hanya bila BELUM ada output
+            streamed_any = False
+            try:
                 for chunk in llm.synthesize_stream("\n\n".join(ctx_parts), question):
-                    print(chunk, end="", flush=True)
+                    if chunk:
+                        print(chunk, end="", flush=True)
+                        streamed_any = True
                 print()
                 return ""
-            return llm.synthesize("\n\n".join(ctx_parts), question)
-        except Exception as e:
-            print(f"LLM synthesis gagal ({e}), pakai ringkasan ekstraktif.", file=sys.stderr)
+            except Exception as e:
+                print(f"\nLLM stream gagal ({e}), pakai ringkasan ekstraktif.", file=sys.stderr)
+                if streamed_any:
+                    # output parsial sudah tercetak — jangan dobel jawaban
+                    return ""
+        else:
+            try:
+                return llm.synthesize("\n\n".join(ctx_parts), question)
+            except Exception as e:
+                print(f"LLM synthesis gagal ({e}), pakai ringkasan ekstraktif.", file=sys.stderr)
 
     # Fallback ekstraktif (tanpa LLM)
     lines = [hits[0][1]["text"].strip()]
@@ -1575,7 +1629,11 @@ def main():
     if not question and not args.watch:
         args.chat = True
 
-    index, matrix, embedder, bm25 = load_index(args)
+    # Lazy embedder: --watch dan --realtime tidak butuh model embedding
+    need_rag = not (args.watch or args.realtime)
+    index, matrix, embedder, bm25 = load_index(args, with_embedder=need_rag)
+    if index is None:
+        return
 
     if args.chat:
         chat_mode(index, matrix, embedder, bm25, args)
