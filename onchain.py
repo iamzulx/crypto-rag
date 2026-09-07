@@ -21,6 +21,7 @@ STABLECOINS = "https://stablecoins.llama.fi"
 DEFILLAMA = "https://api.llama.fi"
 SOLANA_RPC = "https://api.mainnet-beta.solana.com"
 ETH_RPC = "https://ethereum-rpc.publicnode.com"
+ETH_RPC_FALLBACKS = ["https://eth.drpc.org", "https://eth-mainnet.public.blastapi.io"]
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-rag onchain)"}
 
@@ -213,19 +214,29 @@ def solana_epoch():
 
 
 def eth_gas():
-    """Gas fee Ethereum (EIP-1559): gas price, base fee, priority tip."""
-    gp = _post(ETH_RPC, {"jsonrpc": "2.0", "id": 1, "method": "eth_gasPrice", "params": []})
-    fh = _post(ETH_RPC, {"jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
-                         "params": ["4", "latest", [50]]})
-    r_gp = (gp.get("result") or "")
-    r_fh = (fh.get("result") or {})
-    base = (r_fh.get("baseFeePerGas") or ["0"])[-1]
-    reward = (r_fh.get("reward") or [["0"]])[-1][0]
-    return {
-        "gas_price_gwei": _wei2gwei(r_gp),
-        "base_fee_gwei": _wei2gwei(base),
-        "priority_fee_gwei": _wei2gwei(reward),
-    }
+    """Gas fee Ethereum (EIP-1559): gas price, base fee, priority tip.
+
+    Fallback chain: PublicNode -> drpc -> blastapi (semua keyless).
+    """
+    for rpc in [ETH_RPC] + ETH_RPC_FALLBACKS:
+        try:
+            gp = _post(rpc, {"jsonrpc": "2.0", "id": 1, "method": "eth_gasPrice", "params": []})
+            r_gp = (gp.get("result") or "")
+            if not r_gp:
+                continue
+            fh = _post(rpc, {"jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                             "params": ["4", "latest", [50]]})
+            r_fh = (fh.get("result") or {})
+            base = (r_fh.get("baseFeePerGas") or ["0"])[-1]
+            reward = (r_fh.get("reward") or [["0"]])[-1][0]
+            return {
+                "gas_price_gwei": _wei2gwei(r_gp),
+                "base_fee_gwei": _wei2gwei(base),
+                "priority_fee_gwei": _wei2gwei(reward),
+            }
+        except Exception:
+            continue
+    raise RuntimeError("semua Ethereum RPC tidak tersedia")
 
 
 def _sum_dict(vals):
