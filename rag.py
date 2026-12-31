@@ -19,6 +19,7 @@ import history
 import alerts
 import portfolio
 import onchain
+from route_quotes import quote_answer
 import llm
 from common import TOKEN_RE, tokenize, fmt_usd, fmt_big, trend_text
 
@@ -1371,6 +1372,10 @@ def route_and_answer(index, matrix, embedder, bm25, question, args, stream_obj=N
                 "rekomendasi beli/jual. Saya bisa bantu dengan data pasar realtime, "
                 "tren historis, dan penjelasan konsep — mis. 'harga BTC sekarang' "
                 "atau 'tren ETH seminggu terakhir'.")
+
+    quote = quote_answer(question)
+    if quote is not None:
+        return quote
 
     # 0b. Pertanyaan konsep/edukasi -> korpus pengetahuan (dengan grounding data live)
     #     Kecuali bila jelas meminta daftar koin per kategori (topic_override).
