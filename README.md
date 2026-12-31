@@ -183,6 +183,8 @@ venv/bin/python eval_rag.py
 | Order book | `python rag.py "likuiditas BTC"` · `"slippage beli BTC 5 juta"` |
 | Sentimen | `python rag.py "fear and greed index"` · `"tren sentimen seminggu"` |
 | TVL / DeFi | `python rag.py "TVL Aave"` · `"TVL per chain"` |
+| [Simulasi swap SOL ke USDC](https://www.bitpont.com/swap/sol/usdc/) | `python rag.py "simulasi swap 0,01 SOL ke USDC"` |
+| [Simulasi bridge USDC](https://www.bitpont.com/bridge/ethereum/usdc/base/usdc/) | `python rag.py "simulasi bridge 100 USDC dari Ethereum ke Base"` |
 | On-chain | `python rag.py "fee bitcoin"` · `"hashrate jaringan bitcoin"` · `"supply stablecoin"` · `"supply sol"` |
 | Overview pasar | `python rag.py "ringkasan pasar crypto"` · `"dominasi BTC"` |
 | Top movers | `python rag.py "top gainer hari ini"` · `"top loser"` |
@@ -190,6 +192,8 @@ venv/bin/python eval_rag.py
 | RAG statis | `python rag.py "koin market cap terbesar"` · `"tren market cap Solana"` |
 | Watch + alert | `python rag.py --watch BTC ETH SOL` · `--watch "BTC>65000"` · `--watch "ETH<1800"` |
 | Portfolio | `python rag.py "portfolio tambah 0.5 BTC harga 60000"` · `"portfolio"` · `"portfolio hapus BTC"` |
+
+Untuk dua simulasi di atas, gunakan koma sebagai pemisah desimal tanpa pemisah ribuan. Perintah ini meminta kuotasi melalui [MCP Bitpont](https://www.bitpont.com/help/ai-agents/connect-bitpont-mcp/) dengan batas slippage 0,5%. Angka ini adalah batas yang diminta. Lihat jumlah minimum dalam kuotasi untuk setiap rute. Hanya rute dan jumlah yang dikirim, tanpa teks pertanyaan atau alamat dompet. Periksa waktu respons, batas waktu kuotasi jika ada, dan biaya tambahan dalam ETH untuk bridge. Hasilnya bisa berubah. Tidak ada transaksi yang dibuat atau dikirim.
 
 ### Environment variable
 | Variabel | Fungsi |
