@@ -110,7 +110,7 @@ def _format(name, amount, result):
             raise ValueError
         extra = (f"Biaya tambahan di Ethereum: {_units(fee['amount'], 18).normalize():f} ETH. "
                  f"Berlaku hingga {_utc(data['expiresAt'])}.\n")
-    return (f"Simulasi {label}, toleransi 0,5%.\nPerkiraan diterima: {out:f} USDC. "
+    return (f"Simulasi {label}. Batas slippage yang diminta: 0,5%.\nPerkiraan diterima: {out:f} USDC. "
             f"Minimum menurut kuotasi: {minimum:f} USDC.\n{extra}"
             "Biaya gas bisa berubah. Tidak ada transaksi yang dikirim.\n"
             f"Sumber: Bitpont, respons {_utc(result['servedAt'])} — {link}")

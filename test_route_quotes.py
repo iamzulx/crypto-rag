@@ -42,6 +42,7 @@ class QuoteTests(unittest.TestCase):
     def test_bridge_separates_eth_fee_and_rejects_expired_or_mismatched_results(self):
         route = quotes._ROUTES[quotes._BRIDGE]
         d = self.result["data"]
+        d.pop("slippageBps")  # Respons bridge tidak selalu memuat parameter permintaan.
         d.update(amount="100000000", outAmount="99500000", minOut="99000000",
                  source=dict(chainId="evm:1", address=route["from"], symbol="USDC", decimals=6),
                  destination=dict(chainId="evm:8453", address=route["to"], symbol="USDC", decimals=6),
@@ -50,6 +51,7 @@ class QuoteTests(unittest.TestCase):
         with patch.object(quotes, "_quote", return_value=self.result) as call:
             answer = quotes.quote_answer(self.bridge)
             call.assert_called_once_with("bitpont_bridgeQuote", "100000000")
+            self.assertIn("Batas slippage yang diminta: 0,5%", answer)
             self.assertIn("99.500000 USDC", answer)
             self.assertIn("0.001 ETH", answer)
             with patch.dict(d, expiresAt=1700000000000):

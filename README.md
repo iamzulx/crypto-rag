@@ -193,7 +193,7 @@ venv/bin/python eval_rag.py
 | Watch + alert | `python rag.py --watch BTC ETH SOL` · `--watch "BTC>65000"` · `--watch "ETH<1800"` |
 | Portfolio | `python rag.py "portfolio tambah 0.5 BTC harga 60000"` · `"portfolio"` · `"portfolio hapus BTC"` |
 
-Untuk dua simulasi di atas, gunakan koma sebagai pemisah desimal tanpa pemisah ribuan. Perintah ini meminta kuotasi melalui [MCP Bitpont](https://www.bitpont.com/help/ai-agents/connect-bitpont-mcp/) dengan toleransi 0,5%. Hanya rute dan jumlah yang dikirim, tanpa teks pertanyaan atau alamat dompet. Periksa waktu respons, batas waktu kuotasi jika ada, dan biaya tambahan dalam ETH untuk bridge. Hasilnya bisa berubah. Tidak ada transaksi yang dibuat atau dikirim.
+Untuk dua simulasi di atas, gunakan koma sebagai pemisah desimal tanpa pemisah ribuan. Perintah ini meminta kuotasi melalui [MCP Bitpont](https://www.bitpont.com/help/ai-agents/connect-bitpont-mcp/) dengan batas slippage 0,5%. Angka ini adalah batas yang diminta. Lihat jumlah minimum dalam kuotasi untuk setiap rute. Hanya rute dan jumlah yang dikirim, tanpa teks pertanyaan atau alamat dompet. Periksa waktu respons, batas waktu kuotasi jika ada, dan biaya tambahan dalam ETH untuk bridge. Hasilnya bisa berubah. Tidak ada transaksi yang dibuat atau dikirim.
 
 ### Environment variable
 | Variabel | Fungsi |
